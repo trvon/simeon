@@ -54,6 +54,8 @@ simeon_tests = {
   'test_fragment_geometry': 'test_fragment_geometry.cpp',
   'test_case_folding': 'test_case_folding.cpp',
   'test_geom_and_embed': 'test_geom_and_embed.cpp',
+  'test_hardening_regressions': 'test_hardening_regressions.cpp',
+  'test_release_qualification': 'test_release_qualification.cpp',
 }
 
 foreach name, src : simeon_tests

@@ -10,6 +10,8 @@
 #include <string>
 #include <vector>
 
+#include "simeon/detail/hash_fast.hpp"
+#include "simeon/detail/tokenizer_fast.hpp"
 #include "simeon/hasher.hpp"
 #include "simeon/simeon.hpp"
 #include "simeon/tokenizer.hpp"
@@ -67,27 +69,23 @@ std::string_view normalized_text(std::string_view text, TextNormalization normal
     return scratch;
 }
 
-struct DocumentFrequencySink final : NGramEmitter {
-    std::vector<std::uint32_t>& document_frequency;
-    std::vector<std::uint32_t>& last_seen;
+template <class Hasher, bool Pow2> struct DocumentFrequencySinkFast {
+    std::uint32_t* document_frequency;
+    std::uint32_t* last_seen;
+    std::size_t size_or_mask;
     std::uint32_t document_marker;
-    std::uint64_t hash_seed;
-    HashFamily hash_family;
+    Hasher hasher;
     HashedIdfScope scope;
 
-    DocumentFrequencySink(std::vector<std::uint32_t>& frequencies, std::vector<std::uint32_t>& seen,
-                          std::uint32_t marker, std::uint64_t seed, HashFamily family,
-                          HashedIdfScope selected_scope)
-        : document_frequency(frequencies), last_seen(seen), document_marker(marker),
-          hash_seed(seed), hash_family(family), scope(selected_scope) {}
-
-    void on_token(std::string_view token, float token_weight) override {
+    inline void on_token(std::string_view token, float token_weight) noexcept {
         const bool is_character = token_weight > 0.75f;
         if ((scope == HashedIdfScope::Character && !is_character) ||
             (scope == HashedIdfScope::Word && is_character))
             return;
-        const auto feature_hash = hash64(token, hash_seed, hash_family);
-        const auto bucket = static_cast<std::uint32_t>(feature_hash % document_frequency.size());
+        const auto feature_hash = hasher(token);
+        const auto bucket = static_cast<std::uint32_t>(
+            Pow2 ? (static_cast<std::size_t>(feature_hash) & size_or_mask)
+                 : (feature_hash % size_or_mask));
         if (last_seen[bucket] == document_marker)
             return;
         last_seen[bucket] = document_marker;
@@ -157,13 +155,38 @@ HashedIdf HashedIdf::learn(std::span<const std::string_view> corpus,
     };
 
     std::string normalized;
-    for (std::uint32_t document = 0; document < result.document_count_; ++document) {
-        DocumentFrequencySink sink{
-            document_frequency,       last_seen,           document + 1,
-            encoder_config.hash_seed, encoder_config.hash, config.scope,
-        };
-        tokenize(normalized_text(corpus[document], encoder_config.text_normalization, normalized),
-                 tokenizer_config, sink);
+    const std::size_t hash_dim = document_frequency.size();
+    const bool pow2 = (hash_dim & (hash_dim - 1)) == 0;
+    const std::size_t size_or_mask = pow2 ? (hash_dim - 1) : hash_dim;
+    auto run_corpus = [&](auto hasher, auto pow2_tag) {
+        constexpr bool kPow2 = decltype(pow2_tag)::value;
+        using H = decltype(hasher);
+        for (std::uint32_t document = 0; document < result.document_count_; ++document) {
+            DocumentFrequencySinkFast<H, kPow2> sink{
+                document_frequency.data(),
+                last_seen.data(),
+                size_or_mask,
+                document + 1,
+                hasher,
+                config.scope,
+            };
+            detail::tokenize_fast(
+                normalized_text(corpus[document], encoder_config.text_normalization, normalized),
+                tokenizer_config, sink);
+        }
+    };
+    if (encoder_config.hash == HashFamily::SplitMix64) {
+        const detail::SplitMix64Hasher hasher{detail::splitmix64_init(encoder_config.hash_seed)};
+        if (pow2)
+            run_corpus(hasher, std::true_type{});
+        else
+            run_corpus(hasher, std::false_type{});
+    } else {
+        const detail::GenericHasher hasher{encoder_config.hash_seed, encoder_config.hash};
+        if (pow2)
+            run_corpus(hasher, std::true_type{});
+        else
+            run_corpus(hasher, std::false_type{});
     }
 
     result.weights_.resize(config.hash_dim);

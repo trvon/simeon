@@ -43,10 +43,28 @@ void score_bm25_variants_rrf(std::span<const Bm25Index* const> variants, std::st
                              std::span<float> out_scores, float k_rrf = 60.0f);
 
 // Fixed-weight convex combination of z-normalized score legs (Bruch-Gai 2022).
-// Each leg is z-scored over its full span (callers pass pool-restricted
-// vectors), then out[i] = Σ_l weights[l] · z(legs[l])[i]. Validated dev→test
-// on the WSDM(SAB)+WSDM(Atire) pair.
+// Each leg is z-scored over its finite values (callers pass pool-restricted
+// vectors), then out[i] = Σ_l weights[l] · z(legs[l])[i]. Channels that are
+// constant, have stddev <= 1e-12, have no finite values, or have a non-finite
+// weight safely contribute 0.0f; non-finite individual scores also contribute
+// 0.0f without producing NaN/Inf. Validated dev→test on the
+// WSDM(SAB)+WSDM(Atire) pair.
 void convex_fuse_z(std::span<const std::span<const float>> legs, std::span<const float> weights,
                    std::span<float> out_scores) noexcept;
+
+// Z-score convex fusion over sparse (doc_id, score) rankings.
+// For each ranking channel l, computes finite-safe mean and population stddev
+// over finite scores in that channel. Channels that are empty, constant, have
+// stddev <= 1e-12, have no finite scores, or have a non-finite weight safely
+// contribute 0.0f without producing NaN/Inf; non-finite individual scores also
+// contribute 0.0f. Documents absent from a channel receive 0.0f for that
+// channel (mean-imputed). When `weights` is empty, equal weights
+// (1.0f / rankings.size()) are used; if `weights` is non-empty and its size
+// differs from `rankings.size()`, returns an empty vector.
+//
+// Returns the merged ranking sorted by fused score descending, tie-breaking by
+// doc_id ascending with a finite-safe comparator.
+std::vector<std::pair<std::uint32_t, float>> fuse_zscore(std::span<const Ranking> rankings,
+                                                         std::span<const float> weights = {});
 
 } // namespace simeon
