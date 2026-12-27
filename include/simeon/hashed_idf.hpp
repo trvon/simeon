@@ -57,6 +57,7 @@ public:
     std::uint32_t hash_dim() const noexcept { return static_cast<std::uint32_t>(weights_.size()); }
     std::uint32_t document_count() const noexcept { return document_count_; }
     HashedIdfScope scope() const noexcept { return static_cast<HashedIdfScope>(scope_); }
+    std::span<const std::uint16_t> weights() const noexcept { return weights_; }
     std::size_t storage_bytes() const noexcept { return weights_.size() * sizeof(std::uint16_t); }
     std::string fingerprint() const;
 

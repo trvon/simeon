@@ -13,7 +13,11 @@ namespace {
 
 void sort_desc_by_score(std::vector<std::pair<std::uint32_t, float>>& v) {
     std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) {
-        if (a.second != b.second)
+        const bool fa = std::isfinite(a.second);
+        const bool fb = std::isfinite(b.second);
+        if (fa != fb)
+            return fa;
+        if (fa && a.second != b.second)
             return a.second > b.second;
         return a.first < b.first;
     });
@@ -44,6 +48,8 @@ void score_bm25_variants_rrf(std::span<const Bm25Index* const> variants, std::st
     std::vector<std::vector<std::pair<std::uint32_t, float>>> per_variant(variants.size());
     std::vector<float> scratch(nd, 0.0f);
     for (std::size_t v = 0; v < variants.size(); ++v) {
+        if (variants[v] == nullptr)
+            continue;
         std::fill(scratch.begin(), scratch.end(), 0.0f);
         variants[v]->score(query, scratch);
         per_variant[v].reserve(nd);
@@ -72,7 +78,11 @@ std::vector<std::pair<std::uint32_t, float>> top_k(std::span<const float> scores
     for (std::uint32_t i = 0; i < n; ++i)
         all[i] = {i, scores[i]};
     std::partial_sort(all.begin(), all.begin() + k, all.end(), [](const auto& a, const auto& b) {
-        if (a.second != b.second)
+        const bool fa = std::isfinite(a.second);
+        const bool fb = std::isfinite(b.second);
+        if (fa != fb)
+            return fa;
+        if (fa && a.second != b.second)
             return a.second > b.second;
         return a.first < b.first;
     });
@@ -82,22 +92,59 @@ std::vector<std::pair<std::uint32_t, float>> top_k(std::span<const float> scores
 
 namespace {
 
-void zscore_inplace(std::vector<float>& v) noexcept {
-    if (v.empty())
-        return;
+struct ZScoreStats {
     double mean = 0.0;
-    for (float x : v)
-        mean += x;
-    mean /= static_cast<double>(v.size());
+    double inv_sd = 0.0;
+    bool valid = false;
+};
+
+template <typename Iter, typename Getter>
+ZScoreStats compute_zscore_stats(Iter begin, Iter end, Getter get_score) noexcept {
+    std::size_t finite_count = 0;
+    double sum = 0.0;
+    double min_val = 0.0;
+    double max_val = 0.0;
+    for (auto it = begin; it != end; ++it) {
+        const float raw = get_score(*it);
+        if (!std::isfinite(raw))
+            continue;
+        const double x = static_cast<double>(raw);
+        if (finite_count == 0) {
+            min_val = x;
+            max_val = x;
+        } else {
+            if (x < min_val)
+                min_val = x;
+            if (x > max_val)
+                max_val = x;
+        }
+        sum += x;
+        ++finite_count;
+    }
+    if (finite_count == 0 || min_val == max_val)
+        return {};
+
+    const double mean = sum / static_cast<double>(finite_count);
+    if (!std::isfinite(mean))
+        return {};
+
     double var = 0.0;
-    for (float x : v) {
-        const double d = x - mean;
+    for (auto it = begin; it != end; ++it) {
+        const float raw = get_score(*it);
+        if (!std::isfinite(raw))
+            continue;
+        const double d = static_cast<double>(raw) - mean;
         var += d * d;
     }
-    const float sd = static_cast<float>(std::sqrt(var / static_cast<double>(v.size())) + 1e-12);
-    for (float& x : v) {
-        x = static_cast<float>((x - mean) / sd);
-    }
+    const double sd = std::sqrt(var / static_cast<double>(finite_count));
+    if (!std::isfinite(sd) || sd <= 1e-12)
+        return {};
+
+    const double inv_sd = 1.0 / sd;
+    if (!std::isfinite(inv_sd))
+        return {};
+
+    return ZScoreStats{mean, inv_sd, true};
 }
 
 } // namespace
@@ -108,16 +155,92 @@ void convex_fuse_z(std::span<const std::span<const float>> legs, std::span<const
     if (legs.empty() || weights.size() != legs.size())
         return;
     std::fill(out_scores.begin(), out_scores.end(), 0.0f);
-    std::vector<float> z;
-    for (std::size_t l = 0; l < legs.size(); ++l) {
-        if (legs[l].size() != n)
+    if (n == 0)
+        return;
+    for (const auto& leg : legs) {
+        if (leg.size() != n)
             return;
-        z.assign(legs[l].begin(), legs[l].end());
-        zscore_inplace(z);
-        const float w = weights[l];
-        for (std::size_t i = 0; i < n; ++i)
-            out_scores[i] += w * z[i];
     }
+    for (std::size_t l = 0; l < legs.size(); ++l) {
+        const float w = weights[l];
+        if (!std::isfinite(w) || w == 0.0f)
+            continue;
+        const auto stats = compute_zscore_stats(legs[l].begin(), legs[l].end(),
+                                                [](float x) noexcept { return x; });
+        if (!stats.valid)
+            continue;
+        for (std::size_t i = 0; i < n; ++i) {
+            const float x = legs[l][i];
+            if (!std::isfinite(x))
+                continue;
+            const float z =
+                static_cast<float>((static_cast<double>(x) - stats.mean) * stats.inv_sd);
+            if (!std::isfinite(z))
+                continue;
+            const float term = w * z;
+            if (!std::isfinite(term))
+                continue;
+            const float next = out_scores[i] + term;
+            if (std::isfinite(next))
+                out_scores[i] = next;
+        }
+    }
+}
+
+std::vector<std::pair<std::uint32_t, float>> fuse_zscore(std::span<const Ranking> rankings,
+                                                         std::span<const float> weights) {
+    if (rankings.empty())
+        return {};
+    if (!weights.empty() && weights.size() != rankings.size())
+        return {};
+
+    const float default_w = 1.0f / static_cast<float>(rankings.size());
+    std::unordered_map<std::uint32_t, float> acc;
+    std::unordered_map<std::uint32_t, float> dedup;
+    for (std::size_t l = 0; l < rankings.size(); ++l) {
+        const auto& ranking = rankings[l];
+        if (ranking.empty())
+            continue;
+        const float w = weights.empty() ? default_w : weights[l];
+        if (!std::isfinite(w) || w == 0.0f)
+            continue;
+
+        // Deduplicate doc_ids within this channel (keeping max finite score; NaN/Inf only if no
+        // finite score exists for that doc_id) so duplicate entries never skew stats or double-add.
+        dedup.clear();
+        dedup.reserve(ranking.size());
+        for (const auto& [doc_id, raw_score] : ranking) {
+            auto [it, inserted] = dedup.emplace(doc_id, raw_score);
+            if (!inserted) {
+                const bool cur_fin = std::isfinite(it->second);
+                const bool new_fin = std::isfinite(raw_score);
+                if (new_fin && (!cur_fin || raw_score > it->second))
+                    it->second = raw_score;
+            }
+        }
+
+        const auto stats = compute_zscore_stats(
+            dedup.begin(), dedup.end(),
+            [](const std::pair<const std::uint32_t, float>& p) noexcept { return p.second; });
+        for (const auto& [doc_id, raw_score] : dedup) {
+            auto& entry = acc[doc_id];
+            if (!stats.valid || !std::isfinite(raw_score))
+                continue;
+            const float z =
+                static_cast<float>((static_cast<double>(raw_score) - stats.mean) * stats.inv_sd);
+            if (!std::isfinite(z))
+                continue;
+            const float term = w * z;
+            if (!std::isfinite(term))
+                continue;
+            const float next = entry + term;
+            if (std::isfinite(next))
+                entry = next;
+        }
+    }
+    std::vector<std::pair<std::uint32_t, float>> out(acc.begin(), acc.end());
+    sort_desc_by_score(out);
+    return out;
 }
 
 } // namespace simeon

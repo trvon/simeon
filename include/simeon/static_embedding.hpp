@@ -13,7 +13,6 @@
 #include <span>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <vector>
 
 namespace simeon {
@@ -25,7 +24,9 @@ public:
     static StaticEmbedding from_bytes(std::span<const std::uint8_t> bytes);
 
     std::uint32_t dim() const noexcept { return dim_; }
-    std::uint32_t vocab_size() const noexcept { return static_cast<std::uint32_t>(tokens_.size()); }
+    std::uint32_t vocab_size() const noexcept {
+        return token_offsets_.empty() ? 0u : static_cast<std::uint32_t>(token_offsets_.size() - 1);
+    }
     // UINT32_MAX when the table has no unknown token.
     std::uint32_t unk_id() const noexcept { return unk_id_; }
 
@@ -38,22 +39,49 @@ public:
     std::vector<float> encode(std::string_view text) const;
 
 private:
+    // Compact open-addressed hash table with transparent std::string_view lookup.
+    // Keys live in StaticEmbedding::token_arena_ (indexed by token_offsets_), so lookups
+    // never allocate and hash-tag mismatches reject misses without touching the arena.
+    struct FlatVocabMap {
+        struct Slot {
+            std::uint32_t hash = 0;
+            std::uint32_t id = UINT32_MAX;
+        };
+        std::vector<Slot> slots;
+        std::uint32_t mask = 0;
+        std::uint32_t count = 0;
+
+        bool empty() const noexcept { return count == 0; }
+        void init_for(std::size_t expected_entries);
+        void emplace(std::string_view key, std::uint32_t id, const std::string& arena,
+                     const std::vector<std::uint32_t>& offsets);
+        std::uint32_t find(std::string_view key, const std::string& arena,
+                           const std::vector<std::uint32_t>& offsets) const noexcept;
+    };
+
     // Added tokens (HuggingFace AddedVocabulary): matched leftmost-longest before
     // pre-tokenization; non-normalized ones on the raw text, normalized ones after normalization.
     struct AddedTokenSet {
-        std::unordered_map<std::string, std::uint32_t> ids;
+        FlatVocabMap ids;
         std::bitset<256> firstBytes;
+        int singleFirstByte = -1; // -1: none, >=0: unique first byte, -2: multiple
         std::size_t maxBytes = 0;
         bool empty() const noexcept { return ids.empty(); }
     };
 
-    std::string normalize(std::string_view text) const;
+    std::string_view token_view(std::uint32_t id) const noexcept {
+        const std::uint32_t start = token_offsets_[id];
+        return std::string_view(token_arena_.data() + start, token_offsets_[id + 1] - start);
+    }
+
+    void normalize_into(std::string_view text, std::string& out) const;
+    void tokenize_into(std::string_view text, std::vector<std::uint32_t>& out) const;
     void wordpiece(std::string_view word, std::vector<std::uint32_t>& out) const;
     void pretokenize(std::string_view normalized, std::vector<std::uint32_t>& out) const;
     void normalizedSegment(std::string_view raw, std::vector<std::uint32_t>& out) const;
     template <class Fn>
-    static void splitAdded(std::string_view text, const AddedTokenSet& set,
-                           std::vector<std::uint32_t>& out, Fn&& onSegment);
+    void splitAdded(std::string_view text, const AddedTokenSet& set,
+                    std::vector<std::uint32_t>& out, Fn&& onSegment) const;
 
     std::uint32_t dim_ = 0;
     std::uint32_t unk_id_ = UINT32_MAX;
@@ -62,8 +90,9 @@ private:
     std::size_t max_piece_chars_ = 0;
     bool lowercase_ = true;
     bool strip_accents_ = true;
-    std::vector<std::string> tokens_;
-    std::unordered_map<std::string, std::uint32_t> ids_;
+    std::string token_arena_;
+    std::vector<std::uint32_t> token_offsets_;
+    FlatVocabMap ids_;
     AddedTokenSet addedRaw_;        // normalized = false (e.g. special tokens)
     AddedTokenSet addedNormalized_; // normalized = true
     std::vector<float> scales_;
