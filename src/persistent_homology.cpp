@@ -22,8 +22,11 @@ struct UpperTriangular {
             return 1.0f;
         if (i > j)
             std::swap(i, j);
-        const std::uint32_t offset = i * (2 * n - i - 1) / 2 + (j - i - 1);
-        return data[offset];
+        const std::size_t ii = i;
+        const std::size_t jj = j;
+        const std::size_t nn = n;
+        const std::size_t offset = ii * (2u * nn - ii - 1u) / 2u + (jj - ii - 1u);
+        return offset < data.size() ? data[offset] : 0.0f;
     }
 };
 
@@ -81,6 +84,8 @@ PhssResult phss_largest_gap_sorted(std::span<const float> similarities, float th
     std::vector<float> sims;
     sims.reserve(similarities.size());
     for (float s : similarities) {
+        if (!std::isfinite(s))
+            continue;
         if (threshold <= 0.0f || s >= threshold)
             sims.push_back(s);
     }
@@ -158,6 +163,8 @@ PhssResult phss_select_scale(std::span<const float> similarities, std::uint32_t 
             }
         } else {
             for (float s : similarities) {
+                if (!std::isfinite(s))
+                    continue;
                 if (use_threshold && s < cfg.threshold)
                     continue;
                 ++m;
@@ -169,7 +176,7 @@ PhssResult phss_select_scale(std::span<const float> similarities, std::uint32_t 
         if (collect_timings)
             result.edge_gather_us = elapsed_us(t_gather0, Clock::now());
 
-        if (m == 0) {
+        if (m == 0 || !std::isfinite(vmin) || !std::isfinite(vmax)) {
             result.selected_scale = 0.0f;
             return result;
         }
@@ -201,9 +208,16 @@ PhssResult phss_select_scale(std::span<const float> similarities, std::uint32_t 
         // fallback margin below absorbs that.
         const float idx_scale = static_cast<float>(static_cast<double>(nb) / span);
         const auto bucket_update = [&](float s) {
-            std::uint32_t idx = static_cast<std::uint32_t>((s - vmin) * idx_scale);
-            if (idx >= nb)
+            if (!std::isfinite(s))
+                return;
+            const double scaled = (static_cast<double>(s) - static_cast<double>(vmin)) *
+                                  static_cast<double>(idx_scale);
+            std::uint32_t idx = 0;
+            if (scaled >= static_cast<double>(nb)) {
                 idx = nb - 1;
+            } else if (scaled > 0.0) {
+                idx = static_cast<std::uint32_t>(scaled);
+            }
             bmin[idx] = std::min(bmin[idx], s);
             bmax[idx] = std::max(bmax[idx], s);
         };
@@ -262,6 +276,11 @@ PhssResult phss_select_scale(std::span<const float> similarities, std::uint32_t 
         return result;
     }
 
+    const std::size_t required_edges =
+        static_cast<std::size_t>(n) * static_cast<std::size_t>(n - 1u) / 2u;
+    if (similarities.size() < required_edges)
+        return result;
+
     const UpperTriangular sim{similarities, n};
 
     // Phase 1: edge materialization
@@ -275,6 +294,8 @@ PhssResult phss_select_scale(std::span<const float> similarities, std::uint32_t 
     for (std::uint32_t i = 0; i < n; ++i) {
         for (std::uint32_t j = i + 1; j < n; ++j) {
             const float s = sim.at(i, j);
+            if (!std::isfinite(s))
+                continue;
             if (cfg.threshold <= 0.0f || s >= cfg.threshold) {
                 edges.push_back({i, j, s});
             }
@@ -401,12 +422,14 @@ PhssResult phss_select_scale(std::span<const float> similarities, std::uint32_t 
         case PhssConfig::Criterion::LargestGapApprox:
             break;
         case PhssConfig::Criterion::MaxPersistence: {
-            float max_persistence = -1.0f;
+            // Superlevel filtration: components are born at birth=1.0 and die at
+            // death<=birth, so lifetime (persistence) is `birth - death`.
+            float max_persistence = -std::numeric_limits<float>::infinity();
             float best_death = 0.0f;
             for (const auto& pair : diagram_ref) {
-                if (pair.death == std::numeric_limits<float>::infinity())
+                if (!std::isfinite(pair.death))
                     continue;
-                const float persistence = pair.death - pair.birth;
+                const float persistence = pair.birth - pair.death;
                 if (persistence > max_persistence) {
                     max_persistence = persistence;
                     best_death = pair.death;

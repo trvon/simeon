@@ -43,7 +43,17 @@ void top_k_docs(std::span<const float> scores, std::uint32_t k, std::vector<std:
     for (std::size_t i = 0; i < n; ++i)
         idx[i] = static_cast<std::uint32_t>(i);
     std::partial_sort(idx.begin(), idx.begin() + kk, idx.end(),
-                      [&](std::uint32_t a, std::uint32_t b) { return scores[a] > scores[b]; });
+                      [&](std::uint32_t a, std::uint32_t b) {
+                          const float sa = scores[a];
+                          const float sb = scores[b];
+                          const bool fa = std::isfinite(sa);
+                          const bool fb = std::isfinite(sb);
+                          if (fa != fb)
+                              return fa;
+                          if (sa != sb)
+                              return sa > sb;
+                          return a < b;
+                      });
 
     out_ids.reserve(kk);
     out_scores.reserve(kk);
@@ -192,6 +202,8 @@ void score_with_prf(const Bm25Index& idx, std::string_view query,
 std::uint32_t n_terms_for_clarity(float clarity, std::uint32_t n_min, std::uint32_t n_max,
                                   float clarity_lo, float clarity_hi) noexcept {
     if (n_max <= n_min)
+        return n_min;
+    if (!std::isfinite(clarity) || !std::isfinite(clarity_lo) || !std::isfinite(clarity_hi))
         return n_min;
     if (clarity_hi <= clarity_lo)
         return n_min;

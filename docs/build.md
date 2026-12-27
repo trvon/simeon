@@ -31,7 +31,9 @@ Output:
 | `enable_simd_avx2`    |  `true` | Enable AVX2+FMA kernels on x86_64 (auto-probed). Set `false` for distribution builds targeting older x86. |
 | `enable_tests`        |  `true` | Build the unit-test suite.                               |
 | `enable_benchmarks`   |  `true` | Build the microbench + accuracy bench.                   |
-| `enable_fuzz`         | `false` | Build libFuzzer harnesses (clang only).                  |
+| `enable_fuzz`         | `false` | Build libFuzzer harnesses (clang only): `fuzz_tokenize`, `fuzz_encode`, `fuzz_bm25`, `fuzz_flat_hash_map`, `fuzz_geom`, `fuzz_parsers`. |
+| `enable_hardening`    |  `true` | Enable PIE, `-fstack-protector-strong`, `-D_FORTIFY_SOURCE=3`, `-ftrivial-auto-var-init=zero`, Clang dangling/thread-safety errors. |
+| `libcxx_hardening`    |  `fast` | libc++ hardening mode (`none`, `fast`, `extensive`, `debug`); sets `-D_GLIBCXX_ASSERTIONS` on libstdc++. |
 | `enable_coverage`     | `false` | Inject `-fprofile-instr-generate -fcoverage-mapping` (clang) or `--coverage` (gcc). |
 
 Examples:
@@ -72,6 +74,15 @@ meson test -C build-tsan
 ```
 
 Both should run clean. simeon is small enough that the full test suite finishes in <30 s under any sanitizer.
+
+## Static diagnostics (`room`)
+
+`.room.json` configures `room` with `"origin": "all"` so diagnostics are not masked when `simeon` lives under a parent `third_party/` directory:
+
+```sh
+room check --json --compact --compile-commands build/compile_commands.json
+room check --json --compact --compile-commands build-release/compile_commands.json
+```
 
 ## Consuming simeon from another Meson project
 
