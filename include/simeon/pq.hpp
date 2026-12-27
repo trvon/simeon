@@ -137,6 +137,11 @@ public:
     /// inner_product_batch() when k > 16.
     void inner_product_batch_fastscan(const std::uint8_t* codes, std::size_t count,
                                       float* out) const noexcept;
+    /// True 4-bit nibble-packed FastScan for k <= 16 and even m (`m % 2 == 0`).
+    /// `packed_codes` has `count * (m / 2)` bytes (low nibble = subspace 2j, high nibble = 2j+1).
+    /// No-op if k > 16 or m is odd.
+    void inner_product_batch_fastscan_packed4(const std::uint8_t* packed_codes, std::size_t count,
+                                              float* out) const noexcept;
     /// Scores codes[indices[i] * m] for i < count into `out`; bit-identical to inner_product().
     void inner_product_gather(const std::uint8_t* codes, const std::size_t* indices,
                               std::size_t count, float* out) const noexcept;
@@ -146,5 +151,28 @@ private:
     class Impl;
     std::unique_ptr<Impl> impl_;
 };
+
+/// Packs `count` unpacked 4-bit PQ code rows (`count * m` bytes, values in [0, 15]) into
+/// `count * (m / 2)` nibble-packed bytes (`low nibble = subspace 2j`, `high nibble = 2j + 1`).
+/// Requires `m % 2 == 0`. Returns false if `m` is odd or pointers are null with non-zero work.
+inline bool pack_pq_codes_4bit(const std::uint8_t* unpacked, std::uint8_t* packed, std::uint32_t m,
+                               std::size_t count) noexcept {
+    if ((m & 1u) != 0u)
+        return false;
+    if (count == 0 || m == 0u)
+        return true;
+    if (unpacked == nullptr || packed == nullptr)
+        return false;
+    const std::size_t packed_stride = static_cast<std::size_t>(m) / 2u;
+    for (std::size_t v = 0; v < count; ++v) {
+        const std::uint8_t* src = unpacked + v * m;
+        std::uint8_t* dst = packed + v * packed_stride;
+        for (std::size_t j = 0; j < packed_stride; ++j) {
+            dst[j] = static_cast<std::uint8_t>((src[2u * j] & 0x0Fu) |
+                                               ((src[2u * j + 1u] & 0x0Fu) << 4u));
+        }
+    }
+    return true;
+}
 
 } // namespace simeon
