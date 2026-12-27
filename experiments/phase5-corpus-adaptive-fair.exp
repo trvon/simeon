@@ -1,0 +1,149 @@
+# Phase 5 Fair Retest of Pure corpus-adaptive (128 KiB) after fixing FeatureCountSink
+# char/word collision + 2:1 weighting and stratified_idf_fwht empty-bucket quantile bug.
+schema = 1
+name = phase5-corpus-adaptive-fair-dev-v1
+description = "Bug-fixed fair retest of L2-BM25, raw-BM25, and observed-quantile stratified FWHT"
+metric_profile = trec-v1
+training_regime = corpus-adaptive
+phase = exploration
+selection_split = dev
+holdout_split = test
+primary_metric = ndcg_at_10
+document_block_size = 256
+formal_contract = "lean:formal/ExperimentContract.lean"
+
+[variant.base-384]
+kind = hashed_idf_encoder
+idf_hash_dim = 65536
+idf_scope = all
+ngram_mode = char_word
+ngram_min = 3
+ngram_max = 5
+char_ngram_scope = word_bounded
+hash = splitmix64
+hash_seed = 0xA5A5A5A5A5A5A5A5
+text_normalization = ascii_lower
+feature_weighting = raw
+sketch_weighting = raw
+sketch_dim = 8192
+output_dim = 384
+projection = fwht
+projection_seed = 0xDEADBEEFCAFEBABE
+l2_normalize = true
+matryoshka = false
+
+[variant.bm25-384-l2]
+kind = bm25_sketch_idf
+bm25_k1 = 1.5
+bm25_b = 0.35
+l2_normalize_docs = true
+query_binary_tf = true
+idf_hash_dim = 65536
+idf_scope = all
+ngram_mode = char_word
+ngram_min = 3
+ngram_max = 5
+char_ngram_scope = word_bounded
+hash = splitmix64
+hash_seed = 0xA5A5A5A5A5A5A5A5
+text_normalization = ascii_lower
+feature_weighting = raw
+sketch_weighting = raw
+sketch_dim = 8192
+output_dim = 384
+projection = fwht
+projection_seed = 0xDEADBEEFCAFEBABE
+l2_normalize = true
+matryoshka = false
+
+[variant.strat-384-obs]
+kind = stratified_idf_fwht
+rare_dim_fraction = 0.75
+rare_idf_quantile = 0.50
+rare_score_weight = 0.75
+bm25_doc_saturation = false
+idf_hash_dim = 65536
+idf_scope = all
+ngram_mode = char_word
+ngram_min = 3
+ngram_max = 5
+char_ngram_scope = word_bounded
+hash = splitmix64
+hash_seed = 0xA5A5A5A5A5A5A5A5
+text_normalization = ascii_lower
+feature_weighting = raw
+sketch_weighting = raw
+sketch_dim = 8192
+output_dim = 384
+projection = fwht
+projection_seed = 0xDEADBEEFCAFEBABE
+l2_normalize = true
+matryoshka = false
+
+[variant.base-768]
+kind = hashed_idf_encoder
+idf_hash_dim = 65536
+idf_scope = all
+ngram_mode = char_word
+ngram_min = 3
+ngram_max = 5
+char_ngram_scope = word_bounded
+hash = splitmix64
+hash_seed = 0xA5A5A5A5A5A5A5A5
+text_normalization = ascii_lower
+feature_weighting = raw
+sketch_weighting = raw
+sketch_dim = 8192
+output_dim = 768
+projection = fwht
+projection_seed = 0xDEADBEEFCAFEBABE
+l2_normalize = true
+matryoshka = false
+
+[variant.bm25-768-l2]
+kind = bm25_sketch_idf
+bm25_k1 = 1.5
+bm25_b = 0.35
+l2_normalize_docs = true
+query_binary_tf = true
+idf_hash_dim = 65536
+idf_scope = all
+ngram_mode = char_word
+ngram_min = 3
+ngram_max = 5
+char_ngram_scope = word_bounded
+hash = splitmix64
+hash_seed = 0xA5A5A5A5A5A5A5A5
+text_normalization = ascii_lower
+feature_weighting = raw
+sketch_weighting = raw
+sketch_dim = 8192
+output_dim = 768
+projection = fwht
+projection_seed = 0xDEADBEEFCAFEBABE
+l2_normalize = true
+matryoshka = false
+
+[variant.strat-768-obs]
+kind = stratified_idf_fwht
+rare_dim_fraction = 0.75
+rare_idf_quantile = 0.50
+rare_score_weight = 0.75
+bm25_doc_saturation = false
+idf_hash_dim = 65536
+idf_scope = all
+ngram_mode = char_word
+ngram_min = 3
+ngram_max = 5
+char_ngram_scope = word_bounded
+hash = splitmix64
+hash_seed = 0xA5A5A5A5A5A5A5A5
+text_normalization = ascii_lower
+feature_weighting = raw
+sketch_weighting = raw
+sketch_dim = 8192
+output_dim = 768
+projection = fwht
+projection_seed = 0xDEADBEEFCAFEBABE
+l2_normalize = true
+matryoshka = false

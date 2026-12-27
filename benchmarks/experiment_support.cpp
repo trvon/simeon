@@ -481,21 +481,41 @@ void validate_training_regime(const Manifest& manifest) {
     const auto found = manifest.metadata.find("training_regime");
     if (found == manifest.metadata.end())
         throw std::runtime_error("embedding experiment requires training_regime metadata");
-    if (found->second != "artifact-free" && found->second != "corpus-adaptive")
-        throw std::runtime_error("embedding experiment cannot run training_regime '" +
-                                 found->second + "'");
+    const std::string& regime = found->second;
+    if (regime != "artifact-free" && regime != "corpus-adaptive" && regime != "pretrained-static" &&
+        regime != "hybrid-static-adaptive")
+        throw std::runtime_error("embedding experiment cannot run training_regime '" + regime +
+                                 "'");
     for (const auto& variant : manifest.variants) {
         const bool fixed = variant.kind == "encoder";
-        const bool adaptive = variant.kind == "hashed_idf_encoder";
-        const bool adaptive_fusion = variant.kind == "wsdm_idf_fusion";
-        const bool adaptive_coordinates = variant.kind == "coordinate_calibrated_idf";
-        const bool adaptive_family_atlas = variant.kind == "feature_family_atlas_idf";
-        const bool adaptive_reranker = variant.kind == "fragment_geometry_reranker";
-        if (!fixed && !(found->second == "corpus-adaptive" &&
-                        (adaptive || adaptive_fusion || adaptive_coordinates ||
-                         adaptive_family_atlas || adaptive_reranker)))
-            throw std::runtime_error("training_regime '" + found->second +
-                                     "' cannot run variant kind '" + variant.kind + "'");
+        const auto model_it = variant.parameters.find("static_model_path");
+        const bool has_pretrained_model =
+            model_it != variant.parameters.end() && !model_it->second.empty();
+        const bool adaptive =
+            variant.kind == "hashed_idf_encoder" || variant.kind == "wsdm_idf_fusion" ||
+            variant.kind == "coordinate_calibrated_idf" ||
+            variant.kind == "feature_family_atlas_idf" ||
+            variant.kind == "fragment_geometry_reranker" ||
+            variant.kind == "subspace_whitened_idf" || variant.kind == "manifold_geometry_idf" ||
+            variant.kind == "bm25_sketch_idf" || variant.kind == "stratified_idf_fwht" ||
+            (variant.kind == "token_table_hybrid" && !has_pretrained_model);
+        const bool pretrained = variant.kind == "static_embedding";
+        const bool hybrid = variant.kind == "hybrid_static_adaptive" ||
+                            (variant.kind == "token_table_hybrid" && has_pretrained_model);
+
+        bool allowed = false;
+        if (regime == "artifact-free")
+            allowed = fixed;
+        else if (regime == "corpus-adaptive")
+            allowed = fixed || adaptive;
+        else if (regime == "pretrained-static")
+            allowed = fixed || pretrained;
+        else if (regime == "hybrid-static-adaptive")
+            allowed = fixed || adaptive || pretrained || hybrid;
+
+        if (!allowed)
+            throw std::runtime_error("training_regime '" + regime + "' cannot run variant kind '" +
+                                     variant.kind + "'");
     }
 }
 
@@ -581,7 +601,8 @@ std::string fixture_fingerprint(const Fixture& fixture) {
     return fingerprint.finish();
 }
 
-Metrics evaluate_rankings(const std::vector<Ranking>& rankings, const Fixture& fixture) {
+Metrics evaluate_rankings(const std::vector<Ranking>& rankings, const Fixture& fixture,
+                          std::vector<QueryMetrics>* per_query) {
     if (rankings.size() != fixture.query_ids.size())
         throw std::runtime_error("ranking count must match fixture query count");
 
@@ -645,11 +666,25 @@ Metrics evaluate_rankings(const std::vector<Ranking>& rankings, const Fixture& f
             idcg += static_cast<double>(ideal[rank]) / std::log2(static_cast<double>(rank) + 2.0);
         }
 
-        result.ndcg_at_10 += idcg == 0.0 ? 0.0 : dcg / idcg;
-        result.precision_at_10 += static_cast<double>(hits_at_10) / 10.0;
-        result.recall_at_10 += static_cast<double>(hits_at_10) / qrels.size();
-        result.recall_at_100 += static_cast<double>(hits_at_100) / qrels.size();
+        const double q_ndcg = idcg == 0.0 ? 0.0 : dcg / idcg;
+        const double q_prec10 = static_cast<double>(hits_at_10) / 10.0;
+        const double q_rec10 = static_cast<double>(hits_at_10) / qrels.size();
+        const double q_rec100 = static_cast<double>(hits_at_100) / qrels.size();
+        result.ndcg_at_10 += q_ndcg;
+        result.precision_at_10 += q_prec10;
+        result.recall_at_10 += q_rec10;
+        result.recall_at_100 += q_rec100;
         result.mrr_at_10 += reciprocal_rank;
+        if (per_query != nullptr) {
+            per_query->push_back(QueryMetrics{
+                .query_id = fixture.query_ids[query],
+                .ndcg_at_10 = q_ndcg,
+                .precision_at_10 = q_prec10,
+                .recall_at_10 = q_rec10,
+                .recall_at_100 = q_rec100,
+                .mrr_at_10 = reciprocal_rank,
+            });
+        }
     }
 
     if (result.evaluated_queries != 0) {
@@ -661,6 +696,23 @@ Metrics evaluate_rankings(const std::vector<Ranking>& rankings, const Fixture& f
         result.mrr_at_10 /= count;
     }
     return result;
+}
+
+std::string per_query_metrics_json(const std::string& experiment, const std::string& variant,
+                                   const std::string& fixture, const std::string& split,
+                                   const QueryMetrics& qm) {
+    std::ostringstream out;
+    out.imbue(std::locale::classic());
+    out << std::setprecision(17) << "{\"schema\":\"simeon.experiment.per_query.v1\""
+        << ",\"experiment\":\"" << json_escape(experiment) << "\""
+        << ",\"variant\":\"" << json_escape(variant) << "\""
+        << ",\"fixture\":\"" << json_escape(fixture) << "\""
+        << ",\"split\":\"" << json_escape(split) << "\""
+        << ",\"query_id\":\"" << json_escape(qm.query_id) << "\""
+        << ",\"ndcg_at_10\":" << qm.ndcg_at_10 << ",\"precision_at_10\":" << qm.precision_at_10
+        << ",\"recall_at_10\":" << qm.recall_at_10 << ",\"recall_at_100\":" << qm.recall_at_100
+        << ",\"mrr_at_10\":" << qm.mrr_at_10 << "}";
+    return out.str();
 }
 
 EncoderConfig resolve_encoder_config(const VariantSpec& variant) {
@@ -1177,6 +1229,12 @@ EncoderRetrievalRun run_encoder_retrieval(const EncoderConfig& config, const Fix
 
     std::vector<std::string_view> document_views(block_capacity);
     std::vector<float> document_vectors(block_capacity * run.output_dim);
+    // Streaming Welford accumulator for corpus-level isotropy diagnostics (O(dim) memory).
+    std::vector<double> iso_mean(run.output_dim, 0.0);
+    std::vector<double> iso_m2(run.output_dim, 0.0);
+    double iso_sum_sq_norm = 0.0;
+    std::size_t iso_count = 0;
+
     for (std::size_t block_start = 0; block_start < document_count; block_start += block_capacity) {
         const std::size_t block_size = std::min(block_capacity, document_count - block_start);
         for (std::size_t i = 0; i < block_size; ++i)
@@ -1187,6 +1245,22 @@ EncoderRetrievalRun run_encoder_retrieval(const EncoderConfig& config, const Fix
                              document_vectors.data());
         run.document_encode_us +=
             std::chrono::duration<double, std::micro>(Clock::now() - encode_start).count();
+
+        for (std::size_t local = 0; local < block_size; ++local) {
+            const float* vec = document_vectors.data() + local * run.output_dim;
+            ++iso_count;
+            const double inv_n = 1.0 / static_cast<double>(iso_count);
+            double norm_sq = 0.0;
+            for (std::uint32_t d = 0; d < run.output_dim; ++d) {
+                const double x = static_cast<double>(vec[d]);
+                norm_sq += x * x;
+                const double delta = x - iso_mean[d];
+                iso_mean[d] += delta * inv_n;
+                const double delta2 = x - iso_mean[d];
+                iso_m2[d] += delta * delta2;
+            }
+            iso_sum_sq_norm += norm_sq;
+        }
 
         const auto score_start = Clock::now();
         for (std::size_t query = 0; query < query_count; ++query) {
@@ -1218,6 +1292,39 @@ EncoderRetrievalRun run_encoder_retrieval(const EncoderConfig& config, const Fix
 
     for (auto& ranking : run.rankings)
         std::sort(ranking.begin(), ranking.end(), ranking_better);
+
+    if (iso_count > 0 && run.output_dim > 0) {
+        double mean_sq_sum = 0.0;
+        double var_sum = 0.0;
+        double var_sq_sum = 0.0;
+        double sd_sum = 0.0;
+        double sd_sq_sum = 0.0;
+        const double inv_n = 1.0 / static_cast<double>(iso_count);
+        for (std::uint32_t d = 0; d < run.output_dim; ++d) {
+            mean_sq_sum += iso_mean[d] * iso_mean[d];
+            const double var = std::max(0.0, iso_m2[d] * inv_n);
+            const double sd = std::sqrt(var);
+            var_sum += var;
+            var_sq_sum += var * var;
+            sd_sum += sd;
+            sd_sq_sum += sd * sd;
+        }
+        const double inv_dim = 1.0 / static_cast<double>(run.output_dim);
+        run.isotropy.mean_vector_l2 = std::sqrt(mean_sq_sum);
+        run.isotropy.rms_document_l2 = std::sqrt(iso_sum_sq_norm * inv_n);
+        run.isotropy.anisotropy_ratio =
+            run.isotropy.rms_document_l2 > 0.0
+                ? run.isotropy.mean_vector_l2 / run.isotropy.rms_document_l2
+                : 0.0;
+        run.isotropy.mean_coordinate_variance = var_sum * inv_dim;
+        const double mean_sd = sd_sum * inv_dim;
+        const double sd_var = std::max(0.0, sd_sq_sum * inv_dim - mean_sd * mean_sd);
+        run.isotropy.coordinate_stddev_cv = mean_sd > 0.0 ? std::sqrt(sd_var) / mean_sd : 0.0;
+        run.isotropy.variance_effective_dimensions =
+            var_sq_sum > 0.0 ? (var_sum * var_sum) / var_sq_sum : 0.0;
+        run.isotropy.variance_effective_fraction =
+            run.isotropy.variance_effective_dimensions * inv_dim;
+    }
 
     const std::uint64_t vector_bytes =
         sizeof(float) * (query_count * static_cast<std::uint64_t>(run.output_dim) +
@@ -1275,7 +1382,13 @@ std::string encoder_result_json(const ResultContext& context, const EncoderConfi
         << ",\"query_score_mean\":" << query_us_mean << "}"
         << ",\"resources\":{\"artifact_bytes\":" << run.artifact_bytes
         << ",\"estimated_peak_working_bytes\":" << run.peak_working_bytes + run.artifact_bytes
-        << "}}";
+        << "},\"isotropy\":{\"mean_vector_l2\":" << run.isotropy.mean_vector_l2
+        << ",\"rms_document_l2\":" << run.isotropy.rms_document_l2
+        << ",\"anisotropy_ratio\":" << run.isotropy.anisotropy_ratio
+        << ",\"mean_coordinate_variance\":" << run.isotropy.mean_coordinate_variance
+        << ",\"coordinate_stddev_cv\":" << run.isotropy.coordinate_stddev_cv
+        << ",\"variance_effective_dimensions\":" << run.isotropy.variance_effective_dimensions
+        << ",\"variance_effective_fraction\":" << run.isotropy.variance_effective_fraction << "}}";
     return out.str();
 }
 

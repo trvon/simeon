@@ -1,0 +1,38 @@
+# Phase 5 Standalone Pretrained-Static Ablation (requested by gpt-6.3-astra)
+# Proves whether hybrid-static-adaptive adds value over standalone static tables
+# for potion-base-2M (64d) and potion-retrieval-32M (128d, 256d) on dev.
+schema = 1
+name = phase5-standalone-ablation-dev-v1
+description = "Standalone potion-base-2M and potion-retrieval-32M controls on dev"
+metric_profile = trec-v1
+training_regime = pretrained-static
+phase = exploration
+selection_split = dev
+holdout_split = test
+primary_metric = ndcg_at_10
+document_block_size = 256
+formal_contract = "lean:formal/ExperimentContract.lean"
+
+[variant.static-2m-64]
+kind = static_embedding
+static_model_path = fixtures/potion-base-2m-64.smstat
+table_dim = 64
+output_dim = 64
+sketch_dim = 8192
+projection = fwht
+
+[variant.static-32m-128]
+kind = static_embedding
+static_model_path = fixtures/potion-retrieval-32m-128.smstat
+table_dim = 128
+output_dim = 128
+sketch_dim = 8192
+projection = fwht
+
+[variant.static-32m-256]
+kind = static_embedding
+static_model_path = fixtures/potion-retrieval-32m-256.smstat
+table_dim = 256
+output_dim = 256
+sketch_dim = 8192
+projection = fwht

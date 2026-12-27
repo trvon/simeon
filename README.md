@@ -98,14 +98,17 @@ Public headers:
 
 - `<simeon/simeon.hpp>`: encoder
 - `<simeon/hashed_idf.hpp>`: corpus-adaptive document-frequency artifact
-- `<simeon/pq.hpp>`: PQ + ADC
-- `<simeon/retrieval.hpp>`: BM25, fusion, router
+- `<simeon/pq.hpp>`: PQ, ADC, and 4-bit packed FastScan
+- `<simeon/retrieval.hpp>`: BM25, z-score/RRF fusion, router
+- `<simeon/geom/*.hpp>`: manifolds, isotropy/whitening, FWHT rotation, split-block SQ8 (`SMQ8`)
+- `<simeon/embed/*.hpp>`: `TextEncoder`/`TokenTable` concepts, `HashedEncoderAdapter`, `HybridConcatEncoder`
 - `<simeon/corpus_adapter.hpp>`: structured corpus hooks
 
 ## Docs
 
 - Build: [docs/build.md](docs/build.md)
 - Benchmarks: [docs/benchmarks.md](docs/benchmarks.md)
+- Geometry, hybrid encoders, and quantization: [docs/geometry-and-hybrid.md](docs/geometry-and-hybrid.md)
 
 ## Status
 

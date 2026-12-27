@@ -1,0 +1,70 @@
+# Pre-freeze dev constituent synergy ablation requested by gpt-6.3-astra:
+# Verify hybrid-384-a045 beats BOTH 256u and 128s independently,
+# and hybrid-768-a045 beats BOTH 512u and 256s independently.
+schema = 1
+name = phase4-track2-constituents-dev-v1
+description = "Constituent channel synergy ablation on dev (256u, 128s, 512u, 256s)"
+metric_profile = trec-v1
+training_regime = hybrid-static-adaptive
+phase = exploration
+selection_split = dev
+holdout_split = test
+primary_metric = ndcg_at_10
+document_block_size = 256
+formal_contract = "lean:formal/ExperimentContract.lean"
+
+[variant.lexical-256]
+kind = hashed_idf_encoder
+idf_hash_dim = 65536
+idf_scope = all
+ngram_mode = char_word
+ngram_min = 3
+ngram_max = 5
+char_ngram_scope = word_bounded
+hash = splitmix64
+hash_seed = 0xA5A5A5A5A5A5A5A5
+text_normalization = ascii_lower
+feature_weighting = raw
+sketch_weighting = raw
+sketch_dim = 8192
+output_dim = 256
+projection = fwht
+projection_seed = 0xDEADBEEFCAFEBABE
+l2_normalize = true
+matryoshka = false
+
+[variant.static-128]
+kind = static_embedding
+static_model_path = fixtures/potion-base-8m-128.smstat
+table_dim = 128
+output_dim = 128
+sketch_dim = 8192
+projection = fwht
+
+[variant.lexical-512]
+kind = hashed_idf_encoder
+idf_hash_dim = 65536
+idf_scope = all
+ngram_mode = char_word
+ngram_min = 3
+ngram_max = 5
+char_ngram_scope = word_bounded
+hash = splitmix64
+hash_seed = 0xA5A5A5A5A5A5A5A5
+text_normalization = ascii_lower
+feature_weighting = raw
+sketch_weighting = raw
+sketch_dim = 8192
+output_dim = 512
+projection = fwht
+projection_seed = 0xDEADBEEFCAFEBABE
+l2_normalize = true
+matryoshka = false
+
+[variant.static-256]
+kind = static_embedding
+static_model_path = fixtures/potion-base-8m-256.smstat
+table_dim = 256
+output_dim = 256
+sketch_dim = 8192
+projection = fwht

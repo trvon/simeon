@@ -5,6 +5,8 @@ namespace Simeon.Experiment
 inductive TrainingRegime where
   | artifactFree
   | corpusAdaptive
+  | pretrainedStatic
+  | hybridStaticAdaptive
   | evaluationOnly
   deriving BEq, Repr
 
@@ -19,6 +21,11 @@ def sourceAllowed : TrainingRegime → EvidenceSource → Bool
   | .artifactFree, .fixedAlgorithm => true
   | .corpusAdaptive, .fixedAlgorithm => true
   | .corpusAdaptive, .corpusStatistics => true
+  | .pretrainedStatic, .fixedAlgorithm => true
+  | .pretrainedStatic, .pretrainedModel => true
+  | .hybridStaticAdaptive, .fixedAlgorithm => true
+  | .hybridStaticAdaptive, .corpusStatistics => true
+  | .hybridStaticAdaptive, .pretrainedModel => true
   | .evaluationOnly, _ => true
   | _, _ => false
 
@@ -30,6 +37,18 @@ theorem artifactFreeRejectsLabels :
 
 theorem artifactFreeRejectsPretrainedModels :
     sourceAllowed .artifactFree .pretrainedModel = false := rfl
+
+theorem corpusAdaptiveRejectsPretrainedModels :
+    sourceAllowed .corpusAdaptive .pretrainedModel = false := rfl
+
+theorem pretrainedStaticRejectsCorpusStatistics :
+    sourceAllowed .pretrainedStatic .corpusStatistics = false := rfl
+
+theorem pretrainedStaticRejectsLabels :
+    sourceAllowed .pretrainedStatic .relevanceLabels = false := rfl
+
+theorem hybridStaticAdaptiveRejectsLabels :
+    sourceAllowed .hybridStaticAdaptive .relevanceLabels = false := rfl
 
 inductive EncoderMechanism where
   | asciiCaseFold
@@ -237,6 +256,47 @@ theorem featureResidualAllocationCannotHideEnsembleStorage
     allocation.baseDim + allocation.characterResidualDim + allocation.wordResidualDim =
       allocation.storageBudgetDim := by
   simp [FeatureResidualAllocation.usesDeclaredBudget] at valid
+  exact valid.2
+
+/-- Declared float-storage budget across Phase 3 geometric / hybrid spaces:
+    product manifolds (spherical + hyperbolic + euclidean factors), hybrid
+    unlearned + learned static concatenations, Grassmannian k-frames, or
+    randomized fixed-dimensional multi-vector encodings (FDE). -/
+structure GeometryAllocation where
+  sphericalDim : Nat := 0
+  hyperbolicDim : Nat := 0
+  euclideanDim : Nat := 0
+  learnedStaticDim : Nat := 0
+  storageBudgetDim : Nat
+  deriving Repr, BEq
+
+def GeometryAllocation.totalFloats (allocation : GeometryAllocation) : Nat :=
+  allocation.sphericalDim + allocation.hyperbolicDim +
+    allocation.euclideanDim + allocation.learnedStaticDim
+
+def GeometryAllocation.usesDeclaredBudget (allocation : GeometryAllocation) : Bool :=
+  allocation.storageBudgetDim > 0 &&
+    allocation.totalFloats == allocation.storageBudgetDim
+
+theorem geometryAllocationProductManifold384 :
+    GeometryAllocation.usesDeclaredBudget {
+      sphericalDim := 256
+      hyperbolicDim := 128
+      storageBudgetDim := 384
+    } = true := by decide
+
+theorem geometryAllocationHybrid768 :
+    GeometryAllocation.usesDeclaredBudget {
+      sphericalDim := 512
+      learnedStaticDim := 256
+      storageBudgetDim := 768
+    } = true := by decide
+
+theorem geometryAllocationCannotHideStorage
+    (allocation : GeometryAllocation)
+    (valid : allocation.usesDeclaredBudget = true) :
+    allocation.totalFloats = allocation.storageBudgetDim := by
+  simp [GeometryAllocation.usesDeclaredBudget] at valid
   exact valid.2
 
 /-- Label-free observations used to decide whether a family residual may
