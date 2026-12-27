@@ -40,6 +40,7 @@ public:
     std::size_t size() const noexcept { return entries_.size(); }
     bool empty() const noexcept { return entries_.empty(); }
     std::size_t capacity() const noexcept { return keys_.size(); }
+    const std::vector<value_type>& entries() const noexcept { return entries_; }
 
     class iterator {
     public:

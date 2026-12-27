@@ -1,11 +1,17 @@
 #include "simeon/static_embedding.hpp"
+#include "simeon/simd.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <stdexcept>
+
+#if defined(SIMEON_HAS_NEON)
+#include <arm_neon.h>
+#endif
 
 namespace simeon {
 
@@ -158,7 +164,89 @@ struct Reader {
     }
 };
 
+inline std::uint32_t hash_sv(std::string_view sv) noexcept {
+    std::uint64_t h = 0xcbf29ce484222325ULL;
+    for (unsigned char c : sv) {
+        h ^= c;
+        h *= 0x100000001b3ULL;
+    }
+    h ^= h >> 33;
+    h *= 0xff51afd7ed558ccdULL;
+    h ^= h >> 33;
+    return static_cast<std::uint32_t>(h);
+}
+
 } // namespace
+
+void StaticEmbedding::FlatVocabMap::init_for(std::size_t expected_entries) {
+    std::size_t cap = 16;
+    const std::size_t target = expected_entries * 2;
+    while (cap < target)
+        cap <<= 1;
+    slots.assign(cap, Slot{});
+    mask = static_cast<std::uint32_t>(cap - 1);
+    count = 0;
+}
+
+void StaticEmbedding::FlatVocabMap::emplace(std::string_view key, std::uint32_t id,
+                                            const std::string& arena,
+                                            const std::vector<std::uint32_t>& offsets) {
+    if (slots.empty())
+        init_for(8);
+    if ((static_cast<std::size_t>(count) + 1) * 2 > slots.size()) {
+        // Grow and rehash (only happens for AddedTokenSet if >8 entries).
+        std::vector<Slot> old = std::move(slots);
+        init_for(old.size());
+        for (const Slot& s : old) {
+            if (s.id == UINT32_MAX)
+                continue;
+            std::uint32_t idx = s.hash & mask;
+            while (slots[idx].id != UINT32_MAX)
+                idx = (idx + 1) & mask;
+            slots[idx] = s;
+            ++count;
+        }
+    }
+    const std::uint32_t h = hash_sv(key);
+    std::uint32_t idx = h & mask;
+    while (true) {
+        Slot& s = slots[idx];
+        if (s.id == UINT32_MAX) {
+            s.hash = h;
+            s.id = id;
+            ++count;
+            return;
+        }
+        if (s.hash == h) {
+            const std::uint32_t start = offsets[s.id];
+            const std::string_view existing(arena.data() + start, offsets[s.id + 1] - start);
+            if (existing == key)
+                return; // Keep first entry, matching std::unordered_map::emplace.
+        }
+        idx = (idx + 1) & mask;
+    }
+}
+
+std::uint32_t
+StaticEmbedding::FlatVocabMap::find(std::string_view key, const std::string& arena,
+                                    const std::vector<std::uint32_t>& offsets) const noexcept {
+    if (count == 0)
+        return UINT32_MAX;
+    const std::uint32_t h = hash_sv(key);
+    std::uint32_t idx = h & mask;
+    while (true) {
+        const Slot& s = slots[idx];
+        if (s.id == UINT32_MAX)
+            return UINT32_MAX;
+        if (s.hash == h) {
+            const std::uint32_t start = offsets[s.id];
+            const std::string_view existing(arena.data() + start, offsets[s.id + 1] - start);
+            if (existing == key)
+                return s.id;
+        }
+        idx = (idx + 1) & mask;
+    }
+}
 
 StaticEmbedding StaticEmbedding::load(const std::string& path) {
     std::ifstream in(path, std::ios::binary);
@@ -191,12 +279,20 @@ StaticEmbedding StaticEmbedding::from_bytes(std::span<const std::uint8_t> bytes)
     e.lowercase_ = (flags & 1u) != 0;
     e.strip_accents_ = (flags & 2u) != 0;
 
-    e.tokens_.reserve(vocab);
-    e.ids_.reserve(vocab);
+    // Each vocab entry requires at least a 2-byte length prefix, 4-byte scale, and `dim` int8
+    // weights. Check before reserving to prevent OOM from truncated/malicious headers.
+    const std::size_t per_entry_min = 2u + 4u + static_cast<std::size_t>(e.dim_);
+    if (static_cast<std::size_t>(vocab) > (bytes.size() - r.pos) / per_entry_min)
+        throw std::runtime_error("StaticEmbedding: payload too small for declared vocabulary");
+
+    e.token_offsets_.reserve(static_cast<std::size_t>(vocab) + 1);
+    e.token_offsets_.push_back(0);
+    e.token_arena_.reserve(static_cast<std::size_t>(vocab) * 8);
+    e.ids_.init_for(vocab);
     for (std::uint32_t i = 0; i < vocab; ++i) {
         const std::uint16_t len = r.u16();
         r.need(len);
-        std::string tok(reinterpret_cast<const char*>(bytes.data() + r.pos), len);
+        const std::string_view tok(reinterpret_cast<const char*>(bytes.data() + r.pos), len);
         r.pos += len;
         {
             std::string_view body(tok);
@@ -209,8 +305,11 @@ StaticEmbedding StaticEmbedding::from_bytes(std::span<const std::uint8_t> bytes)
             }
             e.max_piece_chars_ = std::max(e.max_piece_chars_, cps);
         }
-        e.ids_.emplace(tok, i);
-        e.tokens_.push_back(std::move(tok));
+        if (len > std::numeric_limits<std::uint32_t>::max() - e.token_arena_.size())
+            throw std::runtime_error("StaticEmbedding: token arena exceeds 4 GiB limit");
+        e.token_arena_.append(tok);
+        e.token_offsets_.push_back(static_cast<std::uint32_t>(e.token_arena_.size()));
+        e.ids_.emplace(tok, i, e.token_arena_, e.token_offsets_);
     }
     if (version >= 2) {
         const std::uint32_t added = r.u32();
@@ -221,12 +320,17 @@ StaticEmbedding StaticEmbedding::from_bytes(std::span<const std::uint8_t> bytes)
             const std::uint32_t aflags = r.u32();
             if (id >= vocab)
                 throw std::runtime_error("StaticEmbedding: added token id out of range");
-            const std::string& content = e.tokens_[id];
+            const std::string_view content = e.token_view(id);
             if (content.empty())
                 throw std::runtime_error("StaticEmbedding: empty added token");
             AddedTokenSet& set = (aflags & 1u) != 0 ? e.addedNormalized_ : e.addedRaw_;
-            set.ids.emplace(content, id);
-            set.firstBytes.set(static_cast<unsigned char>(content.front()));
+            set.ids.emplace(content, id, e.token_arena_, e.token_offsets_);
+            const unsigned char fb = static_cast<unsigned char>(content.front());
+            set.firstBytes.set(fb);
+            if (set.singleFirstByte == -1)
+                set.singleFirstByte = static_cast<int>(fb);
+            else if (set.singleFirstByte != static_cast<int>(fb))
+                set.singleFirstByte = -2;
             set.maxBytes = std::max(set.maxBytes, content.size());
         }
     }
@@ -248,20 +352,46 @@ StaticEmbedding StaticEmbedding::from_bytes(std::span<const std::uint8_t> bytes)
     return e;
 }
 
-std::string StaticEmbedding::normalize(std::string_view text) const {
-    std::string out;
-    out.reserve(text.size() + 8);
+void StaticEmbedding::normalize_into(std::string_view text, std::string& out) const {
+    const char* src = text.data();
+    const std::size_t len = text.size();
+    out.resize(len);
+    char* dst = out.data();
+    std::size_t out_len = 0;
     std::size_t i = 0;
-    while (i < text.size()) {
-        const auto byte = static_cast<unsigned char>(text[i]);
+    const bool lc = lowercase_;
+
+    // Fast path for ASCII prefix (covers ~99% of English documents without per-byte push_back).
+    while (i < len) {
+        const auto byte = static_cast<unsigned char>(src[i]);
         if (byte < 0x80) {
-            // ASCII: no table lookups.
+            ++i;
+            if (byte >= 0x20 && byte != 0x7F) {
+                dst[out_len++] = (lc && byte >= 'A' && byte <= 'Z')
+                                     ? static_cast<char>(byte + ('a' - 'A'))
+                                     : static_cast<char>(byte);
+            } else if (byte == '\t' || byte == '\n' || byte == '\r') {
+                dst[out_len++] = ' ';
+            }
+            continue;
+        }
+        break;
+    }
+    out.resize(out_len);
+    if (i == len)
+        return;
+
+    if (out.capacity() < len + 8)
+        out.reserve(len + 8);
+    while (i < len) {
+        const auto byte = static_cast<unsigned char>(src[i]);
+        if (byte < 0x80) {
             ++i;
             if (byte == ' ' || byte == '\t' || byte == '\n' || byte == '\r') {
                 out.push_back(' ');
             } else if (byte < 0x20 || byte == 0x7F) {
                 continue;
-            } else if (lowercase_ && byte >= 'A' && byte <= 'Z') {
+            } else if (lc && byte >= 'A' && byte <= 'Z') {
                 out.push_back(static_cast<char>(byte + ('a' - 'A')));
             } else {
                 out.push_back(static_cast<char>(byte));
@@ -284,54 +414,104 @@ std::string StaticEmbedding::normalize(std::string_view text) const {
         if (strip_accents_ && cp < 0x10000 && in_ranges(kCombiningMark, cp))
             continue;
         const FoldEntry* fold = nullptr;
-        if (strip_accents_ && lowercase_)
+        if (strip_accents_ && lc)
             fold = find_fold(kFoldStripLower, cp);
-        else if (lowercase_)
+        else if (lc)
             fold = find_fold(kFoldLower, cp);
         else if (strip_accents_)
             fold = find_fold(kFoldStrip, cp);
         if (fold) {
             out.append(reinterpret_cast<const char*>(fold->utf8), fold->len);
-        } else if (lowercase_ && cp >= 'A' && cp <= 'Z') {
+        } else if (lc && cp >= 'A' && cp <= 'Z') {
             out.push_back(static_cast<char>(cp + ('a' - 'A')));
         } else {
             append_utf8(out, cp);
         }
     }
-    return out;
 }
 
 void StaticEmbedding::wordpiece(std::string_view word, std::vector<std::uint32_t>& out) const {
-    // Code point boundaries of the word (buffers reused across calls on this thread).
-    thread_local std::vector<std::size_t> starts;
-    starts.clear();
-    for (std::size_t i = 0; i < word.size();) {
-        starts.push_back(i);
-        next_codepoint(word, i);
-    }
-    const std::size_t n = starts.size();
-    if (n == 0)
+    if (word.empty())
         return;
-    if (n > max_word_chars_) {
-        if (unk_id_ != UINT32_MAX)
-            out.push_back(unk_id_);
-        return;
+
+    // Whole-word fast path: UTF-8 byte length >= codepoint count, so if word.size() is within both
+    // max_word_chars_ and max_piece_chars_, a single transparent string_view probe is exact and
+    // skips UTF-8 boundary scanning entirely.
+    if (word.size() <= max_word_chars_ && word.size() <= max_piece_chars_) {
+        const std::uint32_t hit = ids_.find(word, token_arena_, token_offsets_);
+        if (hit != UINT32_MAX) {
+            out.push_back(hit);
+            return;
+        }
     }
-    starts.push_back(word.size());
+
+    // Code point boundaries of the word (small stack buffer for typical words, thread_local
+    // fallback for unusually long tokens).
+    std::size_t stack_starts[129];
+    std::size_t* starts_ptr = stack_starts;
+    std::size_t n = 0;
+
+    thread_local std::vector<std::size_t> heap_starts;
+    if (word.size() < 128) {
+        for (std::size_t i = 0; i < word.size();) {
+            stack_starts[n++] = i;
+            if (static_cast<unsigned char>(word[i]) < 0x80)
+                ++i;
+            else
+                next_codepoint(word, i);
+        }
+        if (n > max_word_chars_) {
+            if (unk_id_ != UINT32_MAX)
+                out.push_back(unk_id_);
+            return;
+        }
+        stack_starts[n] = word.size();
+    } else {
+        heap_starts.clear();
+        for (std::size_t i = 0; i < word.size();) {
+            heap_starts.push_back(i);
+            if (static_cast<unsigned char>(word[i]) < 0x80)
+                ++i;
+            else
+                next_codepoint(word, i);
+        }
+        n = heap_starts.size();
+        if (n > max_word_chars_) {
+            if (unk_id_ != UINT32_MAX)
+                out.push_back(unk_id_);
+            return;
+        }
+        heap_starts.push_back(word.size());
+        starts_ptr = heap_starts.data();
+    }
 
     const std::size_t mark = out.size();
-    thread_local std::string piece;
+    char stack_piece[128];
+    thread_local std::string heap_piece;
     std::size_t start = 0;
     while (start < n) {
         std::size_t end = std::min(n, start + max_piece_chars_);
         std::uint32_t found = UINT32_MAX;
         while (start < end) {
-            piece.clear();
-            if (start > 0)
-                piece = "##";
-            piece.append(word.substr(starts[start], starts[end] - starts[start]));
-            if (const auto it = ids_.find(piece); it != ids_.end()) {
-                found = it->second;
+            const std::string_view slice =
+                word.substr(starts_ptr[start], starts_ptr[end] - starts_ptr[start]);
+            std::string_view probe;
+            if (start == 0) {
+                probe = slice;
+            } else if (slice.size() + 2 <= sizeof(stack_piece)) {
+                stack_piece[0] = '#';
+                stack_piece[1] = '#';
+                std::memcpy(stack_piece + 2, slice.data(), slice.size());
+                probe = std::string_view(stack_piece, slice.size() + 2);
+            } else {
+                heap_piece.clear();
+                heap_piece.append("##", 2);
+                heap_piece.append(slice);
+                probe = heap_piece;
+            }
+            const std::uint32_t hit = ids_.find(probe, token_arena_, token_offsets_);
+            if (hit != UINT32_MAX) {
+                found = hit;
                 break;
             }
             --end;
@@ -349,26 +529,32 @@ void StaticEmbedding::wordpiece(std::string_view word, std::vector<std::uint32_t
 
 template <class Fn>
 void StaticEmbedding::splitAdded(std::string_view text, const AddedTokenSet& set,
-                                 std::vector<std::uint32_t>& out, Fn&& onSegment) {
+                                 std::vector<std::uint32_t>& out, Fn&& onSegment) const {
     if (set.empty()) {
         onSegment(text);
         return;
     }
-    thread_local std::string probe;
     std::size_t segStart = 0;
     std::size_t i = 0;
+    const int uniqueByte = set.singleFirstByte;
     while (i < text.size()) {
-        if (!set.firstBytes.test(static_cast<unsigned char>(text[i]))) {
+        if (uniqueByte >= 0) {
+            const void* found = std::memchr(text.data() + i, uniqueByte, text.size() - i);
+            if (!found)
+                break;
+            i = static_cast<std::size_t>(static_cast<const char*>(found) - text.data());
+        } else if (!set.firstBytes.test(static_cast<unsigned char>(text[i]))) {
             ++i;
             continue;
         }
         std::size_t matched = 0;
         std::uint32_t id = 0;
         for (std::size_t len = std::min(set.maxBytes, text.size() - i); len > 0; --len) {
-            probe.assign(text.substr(i, len));
-            if (const auto it = set.ids.find(probe); it != set.ids.end()) {
+            const std::uint32_t hit =
+                set.ids.find(text.substr(i, len), token_arena_, token_offsets_);
+            if (hit != UINT32_MAX) {
                 matched = len;
-                id = it->second;
+                id = hit;
                 break;
             }
         }
@@ -397,6 +583,20 @@ void StaticEmbedding::pretokenize(std::string_view norm, std::vector<std::uint32
     std::size_t i = 0;
     while (i < norm.size()) {
         const std::size_t at = i;
+        const auto b0 = static_cast<unsigned char>(norm[i]);
+        if (b0 < 0x80) {
+            ++i;
+            if (b0 == ' ' || b0 == '\t' || b0 == '\n' || b0 == '\r') {
+                flush(at);
+            } else if ((b0 >= 33 && b0 <= 47) || (b0 >= 58 && b0 <= 64) || (b0 >= 91 && b0 <= 96) ||
+                       (b0 >= 123 && b0 <= 126)) {
+                flush(at);
+                wordpiece(norm.substr(at, 1), ids);
+            } else if (word_start == std::string::npos) {
+                word_start = at;
+            }
+            continue;
+        }
         const std::uint32_t cp = next_codepoint(norm, i);
         if (is_split_space(cp)) {
             flush(at);
@@ -412,15 +612,23 @@ void StaticEmbedding::pretokenize(std::string_view norm, std::vector<std::uint32
 
 void StaticEmbedding::normalizedSegment(std::string_view raw,
                                         std::vector<std::uint32_t>& ids) const {
-    const std::string norm = normalize(raw);
+    thread_local std::string norm;
+    normalize_into(raw, norm);
     splitAdded(norm, addedNormalized_, ids,
                [&](std::string_view segment) { pretokenize(segment, ids); });
+    if (norm.capacity() > 65536u) {
+        std::string().swap(norm);
+    }
+}
+
+void StaticEmbedding::tokenize_into(std::string_view text, std::vector<std::uint32_t>& ids) const {
+    splitAdded(text, addedRaw_, ids,
+               [&](std::string_view segment) { normalizedSegment(segment, ids); });
 }
 
 std::vector<std::uint32_t> StaticEmbedding::tokenize(std::string_view text) const {
     std::vector<std::uint32_t> ids;
-    splitAdded(text, addedRaw_, ids,
-               [&](std::string_view segment) { normalizedSegment(segment, ids); });
+    tokenize_into(text, ids);
     return ids;
 }
 
@@ -428,31 +636,65 @@ bool StaticEmbedding::encode(std::string_view text, std::span<float> out) const 
     if (out.size() != dim_)
         throw std::invalid_argument("StaticEmbedding::encode: output size must equal dim()");
     std::fill(out.begin(), out.end(), 0.0f);
+
+    thread_local std::vector<std::uint32_t> token_ids;
+    token_ids.clear();
+    tokenize_into(text, token_ids);
+
     // Accumulate straight into `out`: float * int8 rows vectorize; the mean's 1/n cancels in the
     // L2 normalization.
     float* acc = out.data();
+    const std::uint32_t dim = dim_;
+    const std::size_t num_tokens = token_ids.size();
+    const std::uint32_t* tid_ptr = token_ids.data();
+    const std::int8_t* rows_base = rows_.data();
+    const float* scales_base = scales_.data();
     std::size_t n = 0;
-    for (const std::uint32_t id : tokenize(text)) {
+    for (std::size_t k = 0; k < num_tokens; ++k) {
+        if (k + 4 < num_tokens) {
+            const std::uint32_t next_id = tid_ptr[k + 4];
+            if (next_id != unk_id_) {
+#if defined(__GNUC__) || defined(__clang__)
+                __builtin_prefetch(rows_base + static_cast<std::size_t>(next_id) * dim, 0, 1);
+#endif
+            }
+        }
+        const std::uint32_t id = tid_ptr[k];
         if (id == unk_id_)
             continue;
-        const float s = scales_[id];
-        const std::int8_t* row = rows_.data() + static_cast<std::size_t>(id) * dim_;
-        for (std::uint32_t d = 0; d < dim_; ++d)
+        const float s = scales_base[id];
+        const std::int8_t* row = rows_base + static_cast<std::size_t>(id) * dim;
+        std::uint32_t d = 0;
+#if defined(SIMEON_HAS_NEON)
+        const float32x4_t vs = vdupq_n_f32(s);
+        for (; d + 16 <= dim; d += 16) {
+            const int8x16_t v8 = vld1q_s8(row + d);
+            const int16x8_t lo16 = vmovl_s8(vget_low_s8(v8));
+            const int16x8_t hi16 = vmovl_s8(vget_high_s8(v8));
+            const float32x4_t f0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo16)));
+            const float32x4_t f1 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo16)));
+            const float32x4_t f2 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi16)));
+            const float32x4_t f3 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi16)));
+            vst1q_f32(acc + d, vfmaq_f32(vld1q_f32(acc + d), f0, vs));
+            vst1q_f32(acc + d + 4, vfmaq_f32(vld1q_f32(acc + d + 4), f1, vs));
+            vst1q_f32(acc + d + 8, vfmaq_f32(vld1q_f32(acc + d + 8), f2, vs));
+            vst1q_f32(acc + d + 12, vfmaq_f32(vld1q_f32(acc + d + 12), f3, vs));
+        }
+#endif
+        for (; d < dim; ++d)
             acc[d] += static_cast<float>(row[d]) * s;
         ++n;
     }
+    if (token_ids.capacity() > 16384u) {
+        std::vector<std::uint32_t>().swap(token_ids);
+    }
     if (n == 0)
         return false;
-    double norm = 0.0;
-    for (std::uint32_t d = 0; d < dim_; ++d)
-        norm += static_cast<double>(acc[d]) * acc[d];
-    if (norm <= 0.0) {
+    const float inv = simd::l2_normalize(acc, dim);
+    if (!(inv > 0.0f) || !std::isfinite(inv)) {
         std::fill(out.begin(), out.end(), 0.0f);
         return false;
     }
-    const float inv = static_cast<float>(1.0 / std::sqrt(norm));
-    for (std::uint32_t d = 0; d < dim_; ++d)
-        acc[d] *= inv;
     return true;
 }
 

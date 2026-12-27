@@ -10,10 +10,12 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
+#include "simeon/detail/hash_fast.hpp"
+#include "simeon/detail/tokenizer_fast.hpp"
+#include "simeon/flat_hash_map_u64.hpp"
 #include "simeon/hashed_idf.hpp"
 #include "simeon/hasher.hpp"
 #include "simeon/pmi.hpp"
@@ -46,11 +48,6 @@ std::int32_t signed_sqrt_fixed(std::int32_t value) noexcept {
     // removed by L2 normalization while retaining precision for projection.
     const auto weighted = static_cast<std::int32_t>(integer_sqrt(magnitude << 20));
     return value < 0 ? -weighted : weighted;
-}
-
-std::uint32_t sketch_bucket(std::uint64_t hash, std::uint32_t dimension) noexcept {
-    const auto low = static_cast<std::uint32_t>(hash);
-    return (dimension & (dimension - 1)) == 0 ? low & (dimension - 1) : low % dimension;
 }
 
 } // namespace
@@ -200,6 +197,20 @@ public:
 
         cfg_.output_dim = output_dim_;
 
+        splitmix_init_ = detail::splitmix64_init(cfg_.hash_seed);
+        sketch_dim_pow2_ =
+            (cfg_.sketch_dim != 0) && ((cfg_.sketch_dim & (cfg_.sketch_dim - 1)) == 0);
+        sketch_mask_ = cfg_.sketch_dim > 0 ? (cfg_.sketch_dim - 1) : 0;
+
+        if (cfg_.hashed_idf != nullptr) {
+            const auto weights = cfg_.hashed_idf->weights();
+            idf_weights_ = weights.empty() ? nullptr : weights.data();
+            idf_size_ = weights.size();
+            idf_pow2_ = (idf_size_ != 0) && ((idf_size_ & (idf_size_ - 1)) == 0);
+            idf_mask_ = idf_size_ > 0 ? (idf_size_ - 1) : 0;
+            idf_scope_ = cfg_.hashed_idf->scope();
+        }
+
         if (cfg_.matryoshka) {
             matryoshka_weights_.resize(output_dim_);
             if (!cfg_.matryoshka_weights.empty()) {
@@ -221,52 +232,97 @@ public:
     const EncoderConfig& config() const noexcept { return cfg_; }
 
     void encode_one(std::string_view text, std::span<float> out) const {
-        thread_local std::string normalized_text;
+        constexpr std::size_t kMaxRetainedNormBytes = 16384;
+        constexpr std::uint32_t kMaxRetainedSketchDim = 16384;
+        constexpr std::size_t kMaxRetainedSqrtTfBytes = 256 * 1024;
+
+        std::string heap_normalized;
         if (cfg_.text_normalization == TextNormalization::AsciiLower) {
-            normalized_text.assign(text);
-            for (char& byte : normalized_text) {
+            char* dst = nullptr;
+            if (text.size() <= kMaxRetainedNormBytes) {
+                thread_local std::string tls_normalized;
+                tls_normalized.resize(text.size());
+                dst = tls_normalized.data();
+            } else {
+                heap_normalized.resize(text.size());
+                dst = heap_normalized.data();
+            }
+            const char* src = text.data();
+            const std::size_t len = text.size();
+            for (std::size_t i = 0; i < len; ++i) {
+                char byte = src[i];
                 if (byte >= 'A' && byte <= 'Z')
                     byte = static_cast<char>(byte + ('a' - 'A'));
+                dst[i] = byte;
             }
-            text = normalized_text;
+            text = std::string_view(dst, len);
         }
 
         if (has_pmi_) {
             encode_one_pmi(text, out);
             return;
         }
-        thread_local std::vector<std::int32_t> sketch;
-        sketch.assign(cfg_.sketch_dim, 0);
+
+        std::vector<std::int32_t> heap_sketch;
+        std::int32_t* sketch_ptr = nullptr;
+        if (cfg_.sketch_dim <= kMaxRetainedSketchDim) {
+            thread_local std::vector<std::int32_t> tls_sketch;
+            tls_sketch.assign(cfg_.sketch_dim, 0);
+            sketch_ptr = tls_sketch.data();
+        } else {
+            heap_sketch.assign(cfg_.sketch_dim, 0);
+            sketch_ptr = heap_sketch.data();
+        }
+        std::span<std::int32_t> sketch(sketch_ptr, cfg_.sketch_dim);
 
         if (cfg_.feature_weighting == FeatureWeighting::SqrtTf) {
             thread_local FeatureCountMap feature_counts;
-            thread_local std::vector<std::int64_t> weighted_sketch;
+            struct FeatureCountsGuard {
+                FeatureCountMap& map;
+                std::size_t max_bytes;
+                ~FeatureCountsGuard() noexcept {
+                    map.clear();
+                    if (map.memory_bytes() > max_bytes)
+                        map.shrink_to_fit();
+                }
+            } counts_guard{feature_counts, kMaxRetainedSqrtTfBytes};
+
             feature_counts.clear();
             if (text.size() <= std::numeric_limits<std::size_t>::max() / 4) {
-                const std::size_t reserve_hint = text.size() * 4;
-                if (feature_counts.bucket_count() < reserve_hint)
+                // Cap reserve_hint to 4096 entries (~160 KiB <= kMaxRetainedSqrtTfBytes) so
+                // typical >1.4 KiB documents reuse thread_local storage without thrashing.
+                constexpr std::size_t kMaxSqrtTfReserveHint = 4096;
+                const std::size_t reserve_hint =
+                    std::min<std::size_t>(text.size() * 4, kMaxSqrtTfReserveHint);
+                if (feature_counts.capacity() < reserve_hint)
                     feature_counts.reserve(reserve_hint);
             }
-            SqrtTfSink sink(feature_counts, cfg_.hash_seed, cfg_.hash);
-            tokenize(text, tok_cfg_, sink);
+            run_sqrt_tf(text, feature_counts);
 
-            weighted_sketch.assign(cfg_.sketch_dim, 0);
-            sink.materialize(weighted_sketch.data(), cfg_.sketch_dim, cfg_.hashed_idf);
+            std::vector<std::int64_t> heap_weighted;
+            std::int64_t* weighted_ptr = nullptr;
+            if (cfg_.sketch_dim <= kMaxRetainedSketchDim) {
+                thread_local std::vector<std::int64_t> tls_weighted;
+                tls_weighted.assign(cfg_.sketch_dim, 0);
+                weighted_ptr = tls_weighted.data();
+            } else {
+                heap_weighted.assign(cfg_.sketch_dim, 0);
+                weighted_ptr = heap_weighted.data();
+            }
+
+            materialize_sqrt_tf(feature_counts, weighted_ptr);
             for (std::uint32_t i = 0; i < cfg_.sketch_dim; ++i) {
-                const auto value = weighted_sketch[i];
+                const auto value = weighted_ptr[i];
                 if (value < std::numeric_limits<std::int32_t>::min() ||
                     value > std::numeric_limits<std::int32_t>::max()) {
                     throw std::overflow_error("simeon::Encoder: sqrt-TF sketch overflow");
                 }
-                sketch[i] = static_cast<std::int32_t>(value);
+                sketch_ptr[i] = static_cast<std::int32_t>(value);
             }
         } else if (cfg_.hashed_idf != nullptr) {
-            HashedIdfSink sink(sketch.data(), cfg_.sketch_dim, cfg_.hash_seed, cfg_.hash,
-                               *cfg_.hashed_idf);
-            tokenize(text, tok_cfg_, sink);
+            run_hashed_idf(text, sketch_ptr);
         } else {
-            SketchSink sink(sketch.data(), cfg_.sketch_dim, cfg_.hash_seed, cfg_.hash);
-            tokenize(text, tok_cfg_, sink);
+            run_raw_sketch(text, sketch_ptr);
         }
 
         if (cfg_.sketch_weighting == SketchWeighting::SignedSqrt) {
@@ -278,7 +334,7 @@ public:
             projection_->apply(sketch, out);
         } else {
             for (std::uint32_t i = 0; i < cfg_.sketch_dim; ++i) {
-                out[i] = static_cast<float>(sketch[i]);
+                out[i] = static_cast<float>(sketch_ptr[i]);
             }
         }
 
@@ -302,18 +358,14 @@ private:
         std::uint32_t half_weight = 0;
         std::uint32_t full_weight = 0;
     };
-    using FeatureCountMap = std::unordered_map<std::uint64_t, FeatureCounts>;
+    using FeatureCountMap = FlatHashMapU64<FeatureCounts>;
 
-    struct SqrtTfSink final : public NGramEmitter {
+    template <class Hasher> struct SqrtTfSinkFast {
         FeatureCountMap& counts;
-        std::uint64_t seed;
-        HashFamily family;
+        Hasher hasher;
 
-        SqrtTfSink(FeatureCountMap& c, std::uint64_t s, HashFamily f)
-            : counts(c), seed(s), family(f) {}
-
-        void on_token(std::string_view token, float weight) override {
-            const std::uint64_t h = hash64(token, seed, family);
+        inline void on_token(std::string_view token, float weight) {
+            const std::uint64_t h = hasher(token);
             auto& count = counts[h];
             const auto magnitude = static_cast<std::int32_t>(weight * 2.0f + 0.5f);
             if (magnitude == 1) {
@@ -328,48 +380,62 @@ private:
                 throw std::invalid_argument("simeon::Encoder: unsupported token weight");
             }
         }
-
-        void materialize(std::int64_t* sketch, std::uint32_t dim,
-                         const HashedIdf* idf = nullptr) const {
-            for (const auto& [h, count] : counts) {
-                std::int64_t magnitude = 0;
-                if (count.half_weight != 0) {
-                    const std::int64_t tf_q10 = static_cast<std::int64_t>(
-                        integer_sqrt(static_cast<std::uint64_t>(count.half_weight) << 20));
-                    if (idf != nullptr) {
-                        const std::int64_t idf_q10 =
-                            static_cast<std::int64_t>(idf->weight_q10(h, 0.5f));
-                        magnitude += (tf_q10 * idf_q10) >> 10;
-                    } else {
-                        magnitude += tf_q10;
-                    }
-                }
-                if (count.full_weight != 0) {
-                    const std::int64_t tf_q10 = static_cast<std::int64_t>(
-                        integer_sqrt(static_cast<std::uint64_t>(count.full_weight) << 20));
-                    if (idf != nullptr) {
-                        const std::int64_t idf_q10 =
-                            static_cast<std::int64_t>(idf->weight_q10(h, 1.0f));
-                        magnitude += 2 * ((tf_q10 * idf_q10) >> 10);
-                    } else {
-                        magnitude += 2 * tf_q10;
-                    }
-                }
-                const std::uint32_t bucket = sketch_bucket(h, dim);
-                const std::int64_t sign = ((h >> 63) & 1ULL) ? -1 : 1;
-                sketch[bucket] += sign * magnitude;
-            }
-        }
     };
 
-    struct PmiSumSink final : public NGramEmitter {
+    void run_sqrt_tf(std::string_view text, FeatureCountMap& counts) const {
+        if (cfg_.hash == HashFamily::SplitMix64) {
+            SqrtTfSinkFast<detail::SplitMix64Hasher> sink{counts,
+                                                          detail::SplitMix64Hasher{splitmix_init_}};
+            detail::tokenize_fast(text, tok_cfg_, sink);
+        } else {
+            SqrtTfSinkFast<detail::GenericHasher> sink{
+                counts, detail::GenericHasher{cfg_.hash_seed, cfg_.hash}};
+            detail::tokenize_fast(text, tok_cfg_, sink);
+        }
+    }
+
+    void materialize_sqrt_tf(const FeatureCountMap& counts, std::int64_t* sketch) const {
+        const HashedIdf* idf = cfg_.hashed_idf;
+        const std::uint32_t dim = cfg_.sketch_dim;
+        const std::uint32_t mask = sketch_mask_;
+        const bool pow2 = sketch_dim_pow2_;
+        for (const auto& [h, count] : counts.entries()) {
+            std::int64_t magnitude = 0;
+            if (count.half_weight != 0) {
+                const std::int64_t tf_q10 = static_cast<std::int64_t>(
+                    integer_sqrt(static_cast<std::uint64_t>(count.half_weight) << 20));
+                if (idf != nullptr) {
+                    const std::int64_t idf_q10 =
+                        static_cast<std::int64_t>(idf->weight_q10(h, 0.5f));
+                    magnitude += (tf_q10 * idf_q10) >> 10;
+                } else {
+                    magnitude += tf_q10;
+                }
+            }
+            if (count.full_weight != 0) {
+                const std::int64_t tf_q10 = static_cast<std::int64_t>(
+                    integer_sqrt(static_cast<std::uint64_t>(count.full_weight) << 20));
+                if (idf != nullptr) {
+                    const std::int64_t idf_q10 =
+                        static_cast<std::int64_t>(idf->weight_q10(h, 1.0f));
+                    magnitude += 2 * ((tf_q10 * idf_q10) >> 10);
+                } else {
+                    magnitude += 2 * tf_q10;
+                }
+            }
+            const auto low = static_cast<std::uint32_t>(h);
+            const std::uint32_t bucket = pow2 ? (low & mask) : (low % dim);
+            const std::int64_t sign = ((h >> 63) & 1ULL) ? -1 : 1;
+            sketch[bucket] += sign * magnitude;
+        }
+    }
+
+    struct PmiSumSinkFast {
         const PmiEmbeddings* emb;
         float* out;
         std::uint32_t dim;
 
-        PmiSumSink(const PmiEmbeddings* e, float* o, std::uint32_t d) : emb(e), out(o), dim(d) {}
-
-        void on_token(std::string_view token, float /*weight*/) override {
+        inline void on_token(std::string_view token, float /*weight*/) noexcept {
             const float* r = emb->row(token);
             if (r == nullptr)
                 return;
@@ -391,8 +457,8 @@ private:
             .emit_word = true,
             .bpe = nullptr,
         };
-        PmiSumSink sink(cfg_.pmi_rows, out.data(), output_dim_);
-        tokenize(text, pmi_tok, sink);
+        PmiSumSinkFast sink{cfg_.pmi_rows, out.data(), output_dim_};
+        detail::tokenize_fast(text, pmi_tok, sink);
 
         if (cfg_.matryoshka) {
             simd::scale_vec(out.data(), matryoshka_weights_.data(), output_dim_);
@@ -402,18 +468,15 @@ private:
         }
     }
 
-    struct SketchSink final : public NGramEmitter {
+    template <class Hasher, bool Pow2> struct SketchSinkFast {
         std::int32_t* data;
-        std::uint32_t dim;
-        std::uint64_t seed;
-        HashFamily family;
+        std::uint32_t dim_or_mask;
+        Hasher hasher;
 
-        SketchSink(std::int32_t* d, std::uint32_t n, std::uint64_t s, HashFamily f)
-            : data(d), dim(n), seed(s), family(f) {}
-
-        void on_token(std::string_view token, float weight) override {
-            const std::uint64_t h = hash64(token, seed, family);
-            const std::uint32_t bucket = sketch_bucket(h, dim);
+        inline void on_token(std::string_view token, float weight) noexcept {
+            const std::uint64_t h = hasher(token);
+            const std::uint32_t bucket = Pow2 ? (static_cast<std::uint32_t>(h) & dim_or_mask)
+                                              : (static_cast<std::uint32_t>(h) % dim_or_mask);
             const std::int64_t sign = ((h >> 63) & 1ULL) ? -1 : +1;
             // Integer-weighted count-sketch: char n-grams weight=1.0 → ±2, word tokens
             // weight=0.5 → ±1. Keeps the sketch deterministic int32 across platforms
@@ -426,30 +489,96 @@ private:
         }
     };
 
-    struct HashedIdfSink final : public NGramEmitter {
+    void run_raw_sketch(std::string_view text, std::int32_t* sketch_ptr) const {
+        if (cfg_.hash == HashFamily::SplitMix64) {
+            const detail::SplitMix64Hasher hasher{splitmix_init_};
+            if (sketch_dim_pow2_) {
+                SketchSinkFast<detail::SplitMix64Hasher, true> sink{sketch_ptr, sketch_mask_,
+                                                                    hasher};
+                detail::tokenize_fast(text, tok_cfg_, sink);
+            } else {
+                SketchSinkFast<detail::SplitMix64Hasher, false> sink{sketch_ptr, cfg_.sketch_dim,
+                                                                     hasher};
+                detail::tokenize_fast(text, tok_cfg_, sink);
+            }
+        } else {
+            const detail::GenericHasher hasher{cfg_.hash_seed, cfg_.hash};
+            if (sketch_dim_pow2_) {
+                SketchSinkFast<detail::GenericHasher, true> sink{sketch_ptr, sketch_mask_, hasher};
+                detail::tokenize_fast(text, tok_cfg_, sink);
+            } else {
+                SketchSinkFast<detail::GenericHasher, false> sink{sketch_ptr, cfg_.sketch_dim,
+                                                                  hasher};
+                detail::tokenize_fast(text, tok_cfg_, sink);
+            }
+        }
+    }
+
+    template <class Hasher, bool Pow2, bool IdfPow2> struct HashedIdfSinkFast {
         std::int32_t* data;
-        std::uint32_t dim;
-        std::uint64_t seed;
-        HashFamily family;
-        const HashedIdf& idf;
+        std::uint32_t dim_or_mask;
+        Hasher hasher;
+        const std::uint16_t* idf_weights;
+        std::size_t idf_size_or_mask;
+        HashedIdfScope idf_scope;
 
-        HashedIdfSink(std::int32_t* d, std::uint32_t n, std::uint64_t s, HashFamily f,
-                      const HashedIdf& weights)
-            : data(d), dim(n), seed(s), family(f), idf(weights) {}
-
-        void on_token(std::string_view token, float weight) override {
-            const std::uint64_t h = hash64(token, seed, family);
-            const std::uint32_t bucket = sketch_bucket(h, dim);
+        inline void on_token(std::string_view token, float weight) {
+            const std::uint64_t h = hasher(token);
+            const std::uint32_t bucket = Pow2 ? (static_cast<std::uint32_t>(h) & dim_or_mask)
+                                              : (static_cast<std::uint32_t>(h) % dim_or_mask);
             const std::int64_t sign = ((h >> 63) & 1ULL) ? -1 : 1;
             const std::int64_t base = static_cast<std::int64_t>(weight * 2.0f + 0.5f);
+            const bool is_char = weight > 0.75f;
+            std::uint16_t idf_w = 0;
+            if ((idf_scope == HashedIdfScope::Character && !is_char) ||
+                (idf_scope == HashedIdfScope::Word && is_char)) {
+                idf_w = 1024;
+            } else if (idf_weights != nullptr) {
+                const std::size_t idf_bucket =
+                    IdfPow2 ? (static_cast<std::size_t>(h) & idf_size_or_mask)
+                            : static_cast<std::size_t>(
+                                  h % static_cast<std::uint64_t>(idf_size_or_mask));
+                idf_w = idf_weights[idf_bucket];
+            }
             const std::int64_t updated =
-                static_cast<std::int64_t>(data[bucket]) + sign * base * idf.weight_q10(h, weight);
+                static_cast<std::int64_t>(data[bucket]) + sign * base * idf_w;
             if (updated < std::numeric_limits<std::int32_t>::min() ||
                 updated > std::numeric_limits<std::int32_t>::max())
                 throw std::overflow_error("simeon::Encoder: hashed-IDF sketch overflow");
             data[bucket] = static_cast<std::int32_t>(updated);
         }
     };
+
+    template <class Hasher>
+    void run_hashed_idf_with_hasher(std::string_view text, std::int32_t* sketch_ptr,
+                                    Hasher hasher) const {
+        if (sketch_dim_pow2_ && idf_pow2_) {
+            HashedIdfSinkFast<Hasher, true, true> sink{sketch_ptr,   sketch_mask_, hasher,
+                                                       idf_weights_, idf_mask_,    idf_scope_};
+            detail::tokenize_fast(text, tok_cfg_, sink);
+        } else if (sketch_dim_pow2_) {
+            HashedIdfSinkFast<Hasher, true, false> sink{sketch_ptr,   sketch_mask_, hasher,
+                                                        idf_weights_, idf_size_,    idf_scope_};
+            detail::tokenize_fast(text, tok_cfg_, sink);
+        } else if (idf_pow2_) {
+            HashedIdfSinkFast<Hasher, false, true> sink{sketch_ptr,   cfg_.sketch_dim, hasher,
+                                                        idf_weights_, idf_mask_,       idf_scope_};
+            detail::tokenize_fast(text, tok_cfg_, sink);
+        } else {
+            HashedIdfSinkFast<Hasher, false, false> sink{sketch_ptr,   cfg_.sketch_dim, hasher,
+                                                         idf_weights_, idf_size_,       idf_scope_};
+            detail::tokenize_fast(text, tok_cfg_, sink);
+        }
+    }
+
+    void run_hashed_idf(std::string_view text, std::int32_t* sketch_ptr) const {
+        if (cfg_.hash == HashFamily::SplitMix64) {
+            run_hashed_idf_with_hasher(text, sketch_ptr, detail::SplitMix64Hasher{splitmix_init_});
+        } else {
+            run_hashed_idf_with_hasher(text, sketch_ptr,
+                                       detail::GenericHasher{cfg_.hash_seed, cfg_.hash});
+        }
+    }
 
     void validate() const {
         const bool has_pmi = cfg_.pmi_rows != nullptr;
@@ -557,7 +686,15 @@ private:
     TokenizerConfig tok_cfg_{};
     bool has_projection_ = false;
     bool has_pmi_ = false;
+    bool sketch_dim_pow2_ = false;
+    bool idf_pow2_ = false;
     std::uint32_t output_dim_ = 0;
+    std::uint32_t sketch_mask_ = 0;
+    std::uint64_t splitmix_init_ = 0;
+    const std::uint16_t* idf_weights_ = nullptr;
+    std::size_t idf_size_ = 0;
+    std::size_t idf_mask_ = 0;
+    HashedIdfScope idf_scope_ = HashedIdfScope::All;
     std::unique_ptr<Projection> projection_;
     std::vector<float> matryoshka_weights_;
 };
