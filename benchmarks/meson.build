@@ -85,7 +85,25 @@ recipe_accuracy_exe = executable('simeon_recipe_accuracy_bench',
 embedding_experiment_exe = executable('simeon_embedding_experiment',
   ['embedding_experiment_bench.cpp', 'experiment_support.cpp',
    'fusion_experiment_support.cpp', 'coordinate_experiment_support.cpp',
-   'family_atlas_experiment_support.cpp'],
+   'family_atlas_experiment_support.cpp', 'phase3_experiment_support.cpp'],
+  dependencies: simeon_dep,
+  install: false,
+)
+
+hybrid_pq_bench_exe = executable('simeon_hybrid_pq_bench',
+  ['hybrid_pq_bench.cpp', 'experiment_support.cpp'],
+  dependencies: simeon_dep,
+  install: false,
+)
+
+precision_rerank_bench_exe = executable('simeon_precision_rerank_bench',
+  ['precision_rerank_bench.cpp', 'experiment_support.cpp'],
+  dependencies: simeon_dep,
+  install: false,
+)
+
+integrated_cascade_bench_exe = executable('simeon_integrated_cascade_bench',
+  ['integrated_cascade_bench.cpp', 'experiment_support.cpp'],
   dependencies: simeon_dep,
   install: false,
 )

@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <iostream>
 #include <limits>
 #include <optional>
@@ -18,6 +19,7 @@
 #include "experiment_support.hpp"
 #include "family_atlas_experiment_support.hpp"
 #include "fusion_experiment_support.hpp"
+#include "phase3_experiment_support.hpp"
 
 namespace {
 
@@ -27,6 +29,7 @@ struct Options {
     std::string split = "test";
     std::string variant;
     std::string code_revision = "unrecorded";
+    std::string per_query_out;
     std::size_t document_block_size = 256;
     bool block_size_overridden = false;
 };
@@ -37,7 +40,7 @@ struct Options {
     std::fprintf(stderr,
                  "usage: %s <manifest> --fixture <dir> [--split <name>]\n"
                  "       [--variant <name>] [--document-block-size <count>]\n"
-                 "       [--code-revision <id>]\n",
+                 "       [--code-revision <id>] [--per-query-out <jsonl>]\n",
                  program);
     std::exit(error.empty() ? 0 : 2);
 }
@@ -80,6 +83,8 @@ Options parse_options(int argc, char** argv) {
             options.block_size_overridden = true;
         } else if (option == "--code-revision") {
             options.code_revision = value;
+        } else if (option == "--per-query-out") {
+            options.per_query_out = value;
         } else {
             usage(argv[0], "unknown option " + std::string(option));
         }
@@ -115,6 +120,24 @@ int main(int argc, char** argv) {
         const auto fixture = simeon::experiment::load_fixture(options.fixture_path, options.split);
         const std::string manifest_id = simeon::experiment::manifest_fingerprint(manifest);
         const std::string fixture_id = simeon::experiment::fixture_fingerprint(fixture);
+        std::ofstream per_query_stream;
+        if (!options.per_query_out.empty()) {
+            per_query_stream.open(options.per_query_out, std::ios::out | std::ios::trunc);
+            if (!per_query_stream)
+                throw std::runtime_error("cannot open --per-query-out " + options.per_query_out);
+        }
+        auto write_per_query = [&](const std::string& variant_name,
+                                   const std::vector<simeon::experiment::QueryMetrics>& rows) {
+            if (!per_query_stream.is_open())
+                return;
+            for (const auto& qm : rows) {
+                per_query_stream << simeon::experiment::per_query_metrics_json(
+                                        manifest.name, variant_name, fixture.name, fixture.split,
+                                        qm)
+                                 << '\n';
+            }
+            per_query_stream.flush();
+        };
         bool ran_variant = false;
         std::unique_ptr<simeon::experiment::WsdmIdfFusionWorkspace> fusion_workspace;
         std::unique_ptr<simeon::experiment::CoordinateCalibrationWorkspace> coordinate_workspace;
@@ -152,11 +175,14 @@ int main(int argc, char** argv) {
                 }
                 const auto run = fusion_workspace->run(resolved);
                 const auto evaluation_start = std::chrono::steady_clock::now();
-                const auto metrics = simeon::experiment::evaluate_rankings(run.rankings, fixture);
+                std::vector<simeon::experiment::QueryMetrics> per_query;
+                const auto metrics = simeon::experiment::evaluate_rankings(
+                    run.rankings, fixture, per_query_stream.is_open() ? &per_query : nullptr);
                 const double evaluation_us =
                     std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() -
                                                               evaluation_start)
                         .count();
+                write_per_query(variant.name, per_query);
                 std::cout << simeon::experiment::fusion_result_json(
                                  context, resolved, fusion_workspace->stats(), run, metrics,
                                  evaluation_us, fixture.query_ids.size(), fixture.doc_ids.size(),
@@ -178,11 +204,14 @@ int main(int argc, char** argv) {
                 }
                 const auto run = coordinate_workspace->run(resolved, kRetrievalDepth);
                 const auto evaluation_start = std::chrono::steady_clock::now();
-                const auto metrics = simeon::experiment::evaluate_rankings(run.rankings, fixture);
+                std::vector<simeon::experiment::QueryMetrics> per_query;
+                const auto metrics = simeon::experiment::evaluate_rankings(
+                    run.rankings, fixture, per_query_stream.is_open() ? &per_query : nullptr);
                 const double evaluation_us =
                     std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() -
                                                               evaluation_start)
                         .count();
+                write_per_query(variant.name, per_query);
                 std::cout << simeon::experiment::coordinate_result_json(
                                  context, resolved, coordinate_workspace->stats(), run, metrics,
                                  evaluation_us, fixture.query_ids.size(), fixture.doc_ids.size(),
@@ -204,7 +233,10 @@ int main(int argc, char** argv) {
                 }
                 const auto run = family_atlas_workspace->run(resolved, kRetrievalDepth);
                 const auto evaluation_start = std::chrono::steady_clock::now();
-                const auto metrics = simeon::experiment::evaluate_rankings(run.rankings, fixture);
+                std::vector<simeon::experiment::QueryMetrics> per_query;
+                const auto metrics = simeon::experiment::evaluate_rankings(
+                    run.rankings, fixture, per_query_stream.is_open() ? &per_query : nullptr);
+                write_per_query(variant.name, per_query);
                 simeon::experiment::Metrics base_metrics;
                 if (run.base_evidence_available)
                     base_metrics =
@@ -226,6 +258,59 @@ int main(int argc, char** argv) {
                                  base_metrics, family_metrics, char_metrics, word_metrics,
                                  union_recall, evaluation_us, fixture.query_ids.size(),
                                  fixture.doc_ids.size(), fixture.qrels.size())
+                          << std::endl;
+                continue;
+            }
+
+            if (variant.kind == "subspace_whitened_idf" ||
+                variant.kind == "manifold_geometry_idf" || variant.kind == "token_table_hybrid" ||
+                variant.kind == "static_embedding" || variant.kind == "hybrid_static_adaptive" ||
+                variant.kind == "bm25_sketch_idf" || variant.kind == "stratified_idf_fwht") {
+                simeon::EncoderConfig base_cfg;
+                simeon::experiment::EncoderRetrievalRun run;
+                if (variant.kind == "subspace_whitened_idf") {
+                    const auto resolved =
+                        simeon::experiment::resolve_subspace_whitened_config(variant);
+                    base_cfg = resolved.idf_encoder.encoder;
+                    run = simeon::experiment::run_subspace_whitened_retrieval(resolved, fixture,
+                                                                              kRetrievalDepth);
+                } else if (variant.kind == "manifold_geometry_idf") {
+                    const auto resolved =
+                        simeon::experiment::resolve_manifold_geometry_config(variant);
+                    base_cfg = resolved.idf_encoder.encoder;
+                    run = simeon::experiment::run_manifold_geometry_retrieval(resolved, fixture,
+                                                                              kRetrievalDepth);
+                } else if (variant.kind == "bm25_sketch_idf") {
+                    const auto resolved = simeon::experiment::resolve_bm25_sketch_config(variant);
+                    base_cfg = resolved.idf_encoder.encoder;
+                    run = simeon::experiment::run_bm25_sketch_retrieval(resolved, fixture,
+                                                                        kRetrievalDepth);
+                } else if (variant.kind == "stratified_idf_fwht") {
+                    const auto resolved =
+                        simeon::experiment::resolve_stratified_idf_config(variant);
+                    base_cfg = resolved.idf_encoder.encoder;
+                    run = simeon::experiment::run_stratified_idf_retrieval(resolved, fixture,
+                                                                           kRetrievalDepth);
+                } else {
+                    const auto resolved =
+                        simeon::experiment::resolve_token_table_hybrid_config(variant);
+                    base_cfg = resolved.idf_encoder.encoder;
+                    run = simeon::experiment::run_token_table_hybrid_retrieval(resolved, fixture,
+                                                                               kRetrievalDepth);
+                }
+                const auto evaluation_start = std::chrono::steady_clock::now();
+                std::vector<simeon::experiment::QueryMetrics> per_query;
+                const auto metrics = simeon::experiment::evaluate_rankings(
+                    run.rankings, fixture, per_query_stream.is_open() ? &per_query : nullptr);
+                const double evaluation_us =
+                    std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() -
+                                                              evaluation_start)
+                        .count();
+                write_per_query(variant.name, per_query);
+                std::cout << simeon::experiment::encoder_result_json(
+                                 context, base_cfg, run, metrics, evaluation_us,
+                                 fixture.query_ids.size(), fixture.doc_ids.size(),
+                                 fixture.qrels.size())
                           << std::endl;
                 continue;
             }
@@ -256,10 +341,13 @@ int main(int argc, char** argv) {
             run.artifact_bytes = idf.has_value() ? idf->storage_bytes() : 0;
 
             const auto evaluation_start = std::chrono::steady_clock::now();
-            const auto metrics = simeon::experiment::evaluate_rankings(run.rankings, fixture);
+            std::vector<simeon::experiment::QueryMetrics> per_query;
+            const auto metrics = simeon::experiment::evaluate_rankings(
+                run.rankings, fixture, per_query_stream.is_open() ? &per_query : nullptr);
             const double evaluation_us = std::chrono::duration<double, std::micro>(
                                              std::chrono::steady_clock::now() - evaluation_start)
                                              .count();
+            write_per_query(variant.name, per_query);
 
             std::cout << simeon::experiment::encoder_result_json(
                              context, config, run, metrics, evaluation_us, fixture.query_ids.size(),

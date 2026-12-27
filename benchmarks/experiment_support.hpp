@@ -75,6 +75,15 @@ std::string fixture_fingerprint(const Fixture& fixture);
 
 using Ranking = std::vector<std::pair<float, std::uint32_t>>;
 
+struct QueryMetrics {
+    std::string query_id;
+    double ndcg_at_10 = 0.0;
+    double precision_at_10 = 0.0;
+    double recall_at_10 = 0.0;
+    double recall_at_100 = 0.0;
+    double mrr_at_10 = 0.0;
+};
+
 struct Metrics {
     double ndcg_at_10 = 0.0;
     double precision_at_10 = 0.0;
@@ -87,7 +96,13 @@ struct Metrics {
 // metric_profile=trec-v1:
 //   nDCG@10 uses qrel values as gains, P@10 has a fixed denominator of ten,
 //   recall divides by all positive qrels, and equal scores tie by doc index.
-Metrics evaluate_rankings(const std::vector<Ranking>& rankings, const Fixture& fixture);
+// When `per_query` is non-null, appends one QueryMetrics row per evaluated query.
+Metrics evaluate_rankings(const std::vector<Ranking>& rankings, const Fixture& fixture,
+                          std::vector<QueryMetrics>* per_query = nullptr);
+
+std::string per_query_metrics_json(const std::string& experiment, const std::string& variant,
+                                   const std::string& fixture, const std::string& split,
+                                   const QueryMetrics& qm);
 
 // Resolve all defaults and reject unknown keys so a typo cannot silently
 // create a different experiment than the manifest claims.
@@ -221,6 +236,16 @@ struct FeatureFamilyAtlasConfig {
 FeatureFamilyAtlasConfig resolve_feature_family_atlas_config(const VariantSpec& variant);
 std::string encoder_config_json(const EncoderConfig& config);
 
+struct IsotropyDiagnostics {
+    double mean_vector_l2 = 0.0;
+    double rms_document_l2 = 0.0;
+    double anisotropy_ratio = 0.0;
+    double mean_coordinate_variance = 0.0;
+    double coordinate_stddev_cv = 0.0;
+    double variance_effective_dimensions = 0.0;
+    double variance_effective_fraction = 0.0;
+};
+
 struct EncoderRetrievalRun {
     std::vector<Ranking> rankings;
     std::uint32_t output_dim = 0;
@@ -230,6 +255,7 @@ struct EncoderRetrievalRun {
     double artifact_build_us = 0.0;
     std::uint64_t artifact_bytes = 0;
     std::uint64_t peak_working_bytes = 0;
+    IsotropyDiagnostics isotropy;
 };
 
 // Exact dense retrieval with bounded document-embedding and ranking memory.

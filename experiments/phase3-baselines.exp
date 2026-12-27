@@ -1,0 +1,54 @@
+# Pinned Phase 3 dev baselines (384d compact and 768d quality hashed-IDF FWHT).
+# All Phase 3 geometry / learned / hybrid hypotheses compare against these
+# exact budgets on the dev split before any single-variant holdout promotion.
+schema = 1
+name = phase3-baselines-dev-v1
+description = "Pinned 384d and 768d hashed-IDF FWHT baselines for Phase 3 geometry sweeps"
+metric_profile = trec-v1
+training_regime = corpus-adaptive
+phase = exploration
+selection_split = dev
+holdout_split = test
+primary_metric = ndcg_at_10
+document_block_size = 256
+formal_contract = "lean:formal/ExperimentContract.lean"
+
+[variant.hashed-idf-fwht-384]
+kind = hashed_idf_encoder
+ngram_mode = char_word
+ngram_min = 3
+ngram_max = 5
+char_ngram_scope = word_bounded
+hash = splitmix64
+hash_seed = 0xA5A5A5A5A5A5A5A5
+text_normalization = ascii_lower
+feature_weighting = raw
+sketch_weighting = raw
+sketch_dim = 8192
+output_dim = 384
+projection = fwht
+projection_seed = 0xDEADBEEFCAFEBABE
+l2_normalize = true
+matryoshka = false
+idf_hash_dim = 65536
+idf_scope = all
+
+[variant.hashed-idf-fwht-768]
+kind = hashed_idf_encoder
+ngram_mode = char_word
+ngram_min = 3
+ngram_max = 5
+char_ngram_scope = word_bounded
+hash = splitmix64
+hash_seed = 0xA5A5A5A5A5A5A5A5
+text_normalization = ascii_lower
+feature_weighting = raw
+sketch_weighting = raw
+sketch_dim = 8192
+output_dim = 768
+projection = fwht
+projection_seed = 0xDEADBEEFCAFEBABE
+l2_normalize = true
+matryoshka = false
+idf_hash_dim = 65536
+idf_scope = all

@@ -1,0 +1,22 @@
+# Frozen standalone control — Phase 5 Reused-Holdout Evaluation (potion-retrieval-32M, 256d)
+schema = 1
+name = phase5-static-32m-256-frozen-v1
+description = "Frozen standalone control: minishlab/potion-retrieval-32M 256d int8"
+metric_profile = trec-v1
+training_regime = pretrained-static
+phase = frozen
+selection_split = dev
+holdout_split = test
+selection_manifest = fnv1a64:phase5-standalone-ablation-dev-v1
+primary_metric = ndcg_at_10
+document_block_size = 256
+model_source = "minishlab/potion-retrieval-32M (MIT, sha256:9ca7cae0)"
+formal_contract = "lean:formal/ExperimentContract.lean"
+
+[variant.static-32m-256]
+kind = static_embedding
+static_model_path = fixtures/potion-retrieval-32m-256.smstat
+table_dim = 256
+output_dim = 256
+sketch_dim = 8192
+projection = fwht

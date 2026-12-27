@@ -10,6 +10,7 @@
 #include "experiment_support.hpp"
 #include "family_atlas_experiment_support.hpp"
 #include "fusion_experiment_support.hpp"
+#include "phase3_experiment_support.hpp"
 
 namespace experiment = simeon::experiment;
 
@@ -834,6 +835,121 @@ void test_run_policy_blocks_holdout_peeking_and_requires_lineage() {
     experiment::validate_run_policy(exploration, "test");
 }
 
+void test_phase3_regimes_isotropy_and_per_query_metrics() {
+    auto pretrained = parse(R"(
+        schema=1
+        name=static-check
+        training_regime=pretrained-static
+        [variant.s]
+        kind=static_embedding
+    )");
+    experiment::validate_training_regime(pretrained);
+
+    auto pretrained_bad = parse(R"(
+        schema=1
+        name=static-bad
+        training_regime=pretrained-static
+        [variant.a]
+        kind=hashed_idf_encoder
+    )");
+    bool threw = false;
+    try {
+        experiment::validate_training_regime(pretrained_bad);
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    assert(threw);
+
+    auto adaptive_bad = parse(R"(
+        schema=1
+        name=adaptive-bad
+        training_regime=corpus-adaptive
+        [variant.s]
+        kind=static_embedding
+    )");
+    threw = false;
+    try {
+        experiment::validate_training_regime(adaptive_bad);
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    assert(threw);
+
+    // Closed loophole: corpus-adaptive must reject token_table_hybrid with static_model_path.
+    auto adaptive_smstat_leak = parse(R"(
+        schema=1
+        name=adaptive-leak
+        training_regime=corpus-adaptive
+        [variant.h]
+        kind=token_table_hybrid
+        static_model_path=tests/data/static_fixture/tiny.smstat
+    )");
+    threw = false;
+    try {
+        experiment::validate_training_regime(adaptive_smstat_leak);
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    assert(threw);
+
+    // Closed loophole: static_embedding requires non-empty static_model_path (no corpus fallback).
+    auto static_no_path = parse(R"(
+        schema=1
+        name=static-no-path
+        training_regime=pretrained-static
+        [variant.s]
+        kind=static_embedding
+    )");
+    threw = false;
+    try {
+        (void)experiment::resolve_token_table_hybrid_config(static_no_path.variants[0]);
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    assert(threw);
+
+    auto hybrid = parse(R"(
+        schema=1
+        name=hybrid-ok
+        training_regime=hybrid-static-adaptive
+        [variant.h]
+        kind=hybrid_static_adaptive
+        [variant.s]
+        kind=static_embedding
+        [variant.u]
+        kind=hashed_idf_encoder
+    )");
+    experiment::validate_training_regime(hybrid);
+
+    // Per-query metrics average must match aggregate Metrics and isotropy must be populated.
+    experiment::Fixture fixture;
+    fixture.name = "tiny";
+    fixture.split = "dev";
+    fixture.query_ids = {"q0", "q1"};
+    fixture.query_texts = {"alpha alpha", "beta beta"};
+    fixture.doc_ids = {"d0", "d1", "d2"};
+    fixture.doc_texts = {"alpha alpha", "beta beta", "gamma delta"};
+    fixture.qrels = {{0, 0, 1}, {1, 1, 1}};
+
+    simeon::EncoderConfig config;
+    config.sketch_dim = 64;
+    config.projection = simeon::ProjectionMode::None;
+    const auto run = experiment::run_encoder_retrieval(config, fixture, 2, 3);
+    assert(run.isotropy.rms_document_l2 > 0.0);
+    assert(run.isotropy.anisotropy_ratio >= 0.0 && run.isotropy.anisotropy_ratio <= 1.0001);
+    assert(run.isotropy.variance_effective_dimensions > 0.0);
+
+    std::vector<experiment::QueryMetrics> per_query;
+    const auto agg = experiment::evaluate_rankings(run.rankings, fixture, &per_query);
+    assert(per_query.size() == 2);
+    const double mean_ndcg = 0.5 * (per_query[0].ndcg_at_10 + per_query[1].ndcg_at_10);
+    assert(std::fabs(mean_ndcg - agg.ndcg_at_10) < 1e-12);
+    const std::string pq_json =
+        experiment::per_query_metrics_json("exp", "var", "tiny", "dev", per_query[0]);
+    assert(pq_json.find("\"schema\":\"simeon.experiment.per_query.v1\"") != std::string::npos);
+    assert(pq_json.find("\"query_id\":\"q0\"") != std::string::npos);
+}
+
 } // namespace
 
 int main() {
@@ -855,5 +971,6 @@ int main() {
     test_encoder_retrieval_is_block_size_invariant();
     test_result_record_has_a_versioned_self_describing_schema();
     test_run_policy_blocks_holdout_peeking_and_requires_lineage();
+    test_phase3_regimes_isotropy_and_per_query_metrics();
     return 0;
 }

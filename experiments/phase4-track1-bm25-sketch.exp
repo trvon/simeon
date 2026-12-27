@@ -1,0 +1,174 @@
+# Phase 4 Track 1: Asymmetric BM25 Inner-Product Sketch (128 KiB + 4B avgdl)
+# Designed with gpt-6.3-astra: w_d = sqrt(I_t) * (k1+1)*tf/(K_d+tf), w_q = sqrt(I_t)*1[tf>0],
+# inner product scoring (no doc L2-norm to avoid double length penalty).
+schema = 1
+name = phase4-track1-bm25-sketch-dev-v1
+description = "Sweep asymmetric BM25 inner-product FWHT sketch (k1, b) at 384d and 768d"
+metric_profile = trec-v1
+training_regime = corpus-adaptive
+phase = exploration
+selection_split = dev
+holdout_split = test
+primary_metric = ndcg_at_10
+document_block_size = 256
+formal_contract = "lean:formal/ExperimentContract.lean"
+
+[variant.base-384]
+kind = hashed_idf_encoder
+idf_hash_dim = 65536
+idf_scope = all
+ngram_mode = char_word
+ngram_min = 3
+ngram_max = 5
+char_ngram_scope = word_bounded
+hash = splitmix64
+hash_seed = 0xA5A5A5A5A5A5A5A5
+text_normalization = ascii_lower
+feature_weighting = raw
+sketch_weighting = raw
+sketch_dim = 8192
+output_dim = 384
+projection = fwht
+projection_seed = 0xDEADBEEFCAFEBABE
+l2_normalize = true
+matryoshka = false
+
+[variant.bm25-384-k15-b035]
+kind = bm25_sketch_idf
+bm25_k1 = 1.5
+bm25_b = 0.35
+l2_normalize_docs = false
+query_binary_tf = true
+idf_hash_dim = 65536
+idf_scope = all
+ngram_mode = char_word
+ngram_min = 3
+ngram_max = 5
+char_ngram_scope = word_bounded
+hash = splitmix64
+hash_seed = 0xA5A5A5A5A5A5A5A5
+text_normalization = ascii_lower
+feature_weighting = raw
+sketch_weighting = raw
+sketch_dim = 8192
+output_dim = 384
+projection = fwht
+projection_seed = 0xDEADBEEFCAFEBABE
+l2_normalize = false
+matryoshka = false
+
+[variant.bm25-384-k15-b055]
+kind = bm25_sketch_idf
+bm25_k1 = 1.5
+bm25_b = 0.55
+l2_normalize_docs = false
+query_binary_tf = true
+idf_hash_dim = 65536
+idf_scope = all
+ngram_mode = char_word
+ngram_min = 3
+ngram_max = 5
+char_ngram_scope = word_bounded
+hash = splitmix64
+hash_seed = 0xA5A5A5A5A5A5A5A5
+text_normalization = ascii_lower
+feature_weighting = raw
+sketch_weighting = raw
+sketch_dim = 8192
+output_dim = 384
+projection = fwht
+projection_seed = 0xDEADBEEFCAFEBABE
+l2_normalize = false
+matryoshka = false
+
+[variant.base-768]
+kind = hashed_idf_encoder
+idf_hash_dim = 65536
+idf_scope = all
+ngram_mode = char_word
+ngram_min = 3
+ngram_max = 5
+char_ngram_scope = word_bounded
+hash = splitmix64
+hash_seed = 0xA5A5A5A5A5A5A5A5
+text_normalization = ascii_lower
+feature_weighting = raw
+sketch_weighting = raw
+sketch_dim = 8192
+output_dim = 768
+projection = fwht
+projection_seed = 0xDEADBEEFCAFEBABE
+l2_normalize = true
+matryoshka = false
+
+[variant.bm25-768-k15-b035]
+kind = bm25_sketch_idf
+bm25_k1 = 1.5
+bm25_b = 0.35
+l2_normalize_docs = false
+query_binary_tf = true
+idf_hash_dim = 65536
+idf_scope = all
+ngram_mode = char_word
+ngram_min = 3
+ngram_max = 5
+char_ngram_scope = word_bounded
+hash = splitmix64
+hash_seed = 0xA5A5A5A5A5A5A5A5
+text_normalization = ascii_lower
+feature_weighting = raw
+sketch_weighting = raw
+sketch_dim = 8192
+output_dim = 768
+projection = fwht
+projection_seed = 0xDEADBEEFCAFEBABE
+l2_normalize = false
+matryoshka = false
+
+[variant.bm25-768-k15-b055]
+kind = bm25_sketch_idf
+bm25_k1 = 1.5
+bm25_b = 0.55
+l2_normalize_docs = false
+query_binary_tf = true
+idf_hash_dim = 65536
+idf_scope = all
+ngram_mode = char_word
+ngram_min = 3
+ngram_max = 5
+char_ngram_scope = word_bounded
+hash = splitmix64
+hash_seed = 0xA5A5A5A5A5A5A5A5
+text_normalization = ascii_lower
+feature_weighting = raw
+sketch_weighting = raw
+sketch_dim = 8192
+output_dim = 768
+projection = fwht
+projection_seed = 0xDEADBEEFCAFEBABE
+l2_normalize = false
+matryoshka = false
+
+[variant.bm25-768-k12-b075]
+kind = bm25_sketch_idf
+bm25_k1 = 1.2
+bm25_b = 0.75
+l2_normalize_docs = false
+query_binary_tf = true
+idf_hash_dim = 65536
+idf_scope = all
+ngram_mode = char_word
+ngram_min = 3
+ngram_max = 5
+char_ngram_scope = word_bounded
+hash = splitmix64
+hash_seed = 0xA5A5A5A5A5A5A5A5
+text_normalization = ascii_lower
+feature_weighting = raw
+sketch_weighting = raw
+sketch_dim = 8192
+output_dim = 768
+projection = fwht
+projection_seed = 0xDEADBEEFCAFEBABE
+l2_normalize = false
+matryoshka = false

@@ -134,3 +134,19 @@ nDCG@10, `simeon_recipe_accuracy_bench`, standalone pure-geometry leg
 
 Fusion contribution stays within the ±0.005 dev gate — promoted fusion config
 unchanged; csls is an opt-in knob for the standalone geometry rerank path.
+
+## Hybrid quantization and cascade benchmarks
+
+| Binary | Purpose |
+|---|---|
+| `simeon_hybrid_pq_bench` | Matched-byte `m=48`/`m=96` packed4 FastScan PQ + `SplitBlockSQ8` / FP16 / FP32 rerank ladder |
+| `simeon_precision_rerank_bench` | Semantic calibration (`SubspaceWhitener`), top-100 BM25 z-score, PRF, and passage MaxSim rerank |
+| `simeon_integrated_cascade_bench` | End-to-end quality x latency x index-RAM comparison (`E0`..`E7`, zero FP32 doc vectors for `E4`..`E7`) |
+
+```sh
+./build-release/benchmarks/simeon_integrated_cascade_bench \
+  fixtures/fiqa --split dev --model fixtures/potion-retrieval-32m-128.smstat
+```
+
+Full Pareto tables, first-use `arguana`/`scidocs` holdout results, and rejected
+hypotheses live in [geometry-and-hybrid.md](geometry-and-hybrid.md).
