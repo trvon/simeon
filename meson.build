@@ -191,6 +191,9 @@ common_srcs = [
   'src/text_rank.cpp',
   'src/fragment_geometry.cpp',
   'src/static_embedding.cpp',
+  'src/geom_calibration.cpp',
+  'src/geom_rotation.cpp',
+  'src/geom_sq8.cpp',
   'src/arch/scalar.cpp',
   'src/persistent_homology.cpp',
 ]
@@ -274,6 +277,26 @@ install_headers(
     'include/simeon/detail/ascii.hpp',
   ],
   subdir: 'simeon/detail',
+)
+
+install_headers(
+  [
+    'include/simeon/geom/manifold.hpp',
+    'include/simeon/geom/calibration.hpp',
+    'include/simeon/geom/rotation.hpp',
+    'include/simeon/geom/sq8.hpp',
+  ],
+  subdir: 'simeon/geom',
+)
+
+install_headers(
+  [
+    'include/simeon/embed/concepts.hpp',
+    'include/simeon/embed/token_table.hpp',
+    'include/simeon/embed/hybrid.hpp',
+    'include/simeon/embed/hashed_encoder.hpp',
+  ],
+  subdir: 'simeon/embed',
 )
 
 if get_option('enable_tests')

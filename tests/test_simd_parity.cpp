@@ -8,6 +8,7 @@
 #include <string_view>
 #include <vector>
 
+#include "simeon/pq.hpp"
 #include "simeon/simd.hpp"
 #include "simeon/simeon.hpp"
 
@@ -612,6 +613,377 @@ void test_pq_fastscan_lut16_parity() {
     }
 }
 
+void test_dot_i8_parity() {
+    // Null and zero-length guards across all tiers.
+    const std::int8_t dummy[4] = {1, 2, 3, 4};
+    assert(simeon::simd::dot_i8_scalar(nullptr, dummy, 4) == 0);
+    assert(simeon::simd::dot_i8_scalar(dummy, nullptr, 4) == 0);
+    assert(simeon::simd::dot_i8_scalar(dummy, dummy, 0) == 0);
+    assert(simeon::simd::dot_i8(nullptr, dummy, 4) == 0);
+    assert(simeon::simd::dot_i8(dummy, nullptr, 4) == 0);
+    assert(simeon::simd::dot_i8(dummy, dummy, 0) == 0);
+#if defined(SIMEON_HAS_NEON)
+    assert(simeon::simd::dot_i8_neon(nullptr, dummy, 4) == 0);
+    assert(simeon::simd::dot_i8_neon(dummy, nullptr, 4) == 0);
+    assert(simeon::simd::dot_i8_neon(dummy, dummy, 0) == 0);
+#endif
+#if defined(SIMEON_HAS_AVX2)
+    assert(simeon::simd::dot_i8_avx2(nullptr, dummy, 4) == 0);
+    assert(simeon::simd::dot_i8_avx2(dummy, nullptr, 4) == 0);
+    assert(simeon::simd::dot_i8_avx2(dummy, dummy, 0) == 0);
+#endif
+
+    std::mt19937 rng(0x18D0718u);
+    std::uniform_int_distribution<int> dist(-128, 127);
+    for (std::size_t n :
+         {std::size_t{0},   std::size_t{1},   std::size_t{2},   std::size_t{3},   std::size_t{7},
+          std::size_t{8},   std::size_t{9},   std::size_t{15},  std::size_t{16},  std::size_t{17},
+          std::size_t{31},  std::size_t{32},  std::size_t{33},  std::size_t{63},  std::size_t{64},
+          std::size_t{127}, std::size_t{128}, std::size_t{255}, std::size_t{256}, std::size_t{384},
+          std::size_t{513}, std::size_t{1024}}) {
+        std::vector<std::int8_t> a(n), b(n);
+        for (std::size_t i = 0; i < n; ++i) {
+            a[i] = static_cast<std::int8_t>(dist(rng));
+            b[i] = static_cast<std::int8_t>(dist(rng));
+        }
+        const std::int32_t ref = simeon::simd::dot_i8_scalar(a.data(), b.data(), n);
+        assert(simeon::simd::dot_i8(a.data(), b.data(), n) == ref);
+        assert(simeon::simd::dot_i8(std::span<const std::int8_t>(a),
+                                    std::span<const std::int8_t>(b)) == ref);
+#if defined(SIMEON_HAS_NEON)
+        assert(simeon::simd::dot_i8_neon(a.data(), b.data(), n) == ref);
+#endif
+#if defined(SIMEON_HAS_AVX2)
+        assert(simeon::simd::dot_i8_avx2(a.data(), b.data(), n) == ref);
+#endif
+    }
+
+    // Immunity to -128 * -128 saturation across all SIMD widths.
+    for (std::size_t n : {std::size_t{1}, std::size_t{8}, std::size_t{16}, std::size_t{32},
+                          std::size_t{64}, std::size_t{129}}) {
+        std::vector<std::int8_t> a(n, static_cast<std::int8_t>(-128));
+        std::vector<std::int8_t> b(n, static_cast<std::int8_t>(-128));
+        const std::int32_t expected = static_cast<std::int32_t>(n * 16384u);
+        assert(simeon::simd::dot_i8_scalar(a.data(), b.data(), n) == expected);
+        assert(simeon::simd::dot_i8(a.data(), b.data(), n) == expected);
+#if defined(SIMEON_HAS_NEON)
+        assert(simeon::simd::dot_i8_neon(a.data(), b.data(), n) == expected);
+#endif
+#if defined(SIMEON_HAS_AVX2)
+        assert(simeon::simd::dot_i8_avx2(a.data(), b.data(), n) == expected);
+#endif
+    }
+}
+
+void test_dot_f32_i8_parity() {
+    const float fdummy[4] = {1.0f, 2.0f, 3.0f, 4.0f};
+    const std::int8_t idummy[4] = {1, -2, 3, -4};
+    assert(simeon::simd::dot_f32_i8_scalar(nullptr, idummy, 4) == 0.0f);
+    assert(simeon::simd::dot_f32_i8_scalar(fdummy, nullptr, 4) == 0.0f);
+    assert(simeon::simd::dot_f32_i8_scalar(fdummy, idummy, 0) == 0.0f);
+    assert(simeon::simd::dot_f32_i8(nullptr, idummy, 4) == 0.0f);
+    assert(simeon::simd::dot_f32_i8(fdummy, nullptr, 4) == 0.0f);
+    assert(simeon::simd::dot_f32_i8(fdummy, idummy, 0) == 0.0f);
+#if defined(SIMEON_HAS_NEON)
+    assert(simeon::simd::dot_f32_i8_neon(nullptr, idummy, 4) == 0.0f);
+    assert(simeon::simd::dot_f32_i8_neon(fdummy, nullptr, 4) == 0.0f);
+    assert(simeon::simd::dot_f32_i8_neon(fdummy, idummy, 0) == 0.0f);
+#endif
+#if defined(SIMEON_HAS_AVX2)
+    assert(simeon::simd::dot_f32_i8_avx2(nullptr, idummy, 4) == 0.0f);
+    assert(simeon::simd::dot_f32_i8_avx2(fdummy, nullptr, 4) == 0.0f);
+    assert(simeon::simd::dot_f32_i8_avx2(fdummy, idummy, 0) == 0.0f);
+#endif
+
+    std::mt19937 rng(0xF3218D07u);
+    std::uniform_real_distribution<float> fdist(-2.0f, 2.0f);
+    std::uniform_int_distribution<int> idist(-128, 127);
+    for (std::size_t n :
+         {std::size_t{0}, std::size_t{1}, std::size_t{3}, std::size_t{4}, std::size_t{7},
+          std::size_t{8}, std::size_t{9}, std::size_t{15}, std::size_t{16}, std::size_t{17},
+          std::size_t{31}, std::size_t{32}, std::size_t{63}, std::size_t{128}, std::size_t{256},
+          std::size_t{384}, std::size_t{513}}) {
+        std::vector<float> a(n);
+        std::vector<std::int8_t> b(n);
+        for (std::size_t i = 0; i < n; ++i) {
+            a[i] = fdist(rng);
+            b[i] = static_cast<std::int8_t>(idist(rng));
+        }
+        const float ref = simeon::simd::dot_f32_i8_scalar(a.data(), b.data(), n);
+        const float scale = std::max(1.0f, std::fabs(ref));
+        const float disp = simeon::simd::dot_f32_i8(a.data(), b.data(), n);
+        assert(std::fabs(disp - ref) <= 1e-4f * scale);
+        const float sp =
+            simeon::simd::dot_f32_i8(std::span<const float>(a), std::span<const std::int8_t>(b));
+        assert(std::fabs(sp - ref) <= 1e-4f * scale);
+#if defined(SIMEON_HAS_NEON)
+        const float nv = simeon::simd::dot_f32_i8_neon(a.data(), b.data(), n);
+        assert(std::fabs(nv - ref) <= 1e-4f * scale);
+#endif
+#if defined(SIMEON_HAS_AVX2)
+        const float av = simeon::simd::dot_f32_i8_avx2(a.data(), b.data(), n);
+        assert(std::fabs(av - ref) <= 1e-4f * scale);
+#endif
+    }
+}
+
+void test_pq_fastscan_lut16_packed4_parity() {
+    std::mt19937 rng(0x4B17FA57u);
+    std::uniform_int_distribution<int> u8_dist(0, 255);
+    std::uniform_int_distribution<int> code_dist(0, 15);
+
+    // pack_pq_codes_4bit odd-m and null-pointer guards.
+    std::uint8_t dummy_u[4] = {1, 2, 3, 4};
+    std::uint8_t dummy_p[2] = {};
+    assert(!simeon::pack_pq_codes_4bit(dummy_u, dummy_p, 3u, 1u));
+    assert(!simeon::pack_pq_codes_4bit(nullptr, dummy_p, 4u, 1u));
+    assert(!simeon::pack_pq_codes_4bit(dummy_u, nullptr, 4u, 1u));
+    assert(simeon::pack_pq_codes_4bit(nullptr, nullptr, 4u, 0u));
+
+    // Cover m=0, small tails, multiples of 16 (8x8 NEON transpose), non-multiples of 16,
+    // and m > 240 (uint16->uint32 accumulator flush).
+    for (std::uint32_t m : {0u, 2u, 4u, 8u, 16u, 18u, 32u, 48u, 64u, 96u, 240u, 256u, 300u}) {
+        std::vector<std::uint8_t> lut(static_cast<std::size_t>(m) * 16u);
+        for (auto& x : lut)
+            x = static_cast<std::uint8_t>(u8_dist(rng));
+        const float scale = 0.0125f;
+        const float offset = -3.25f;
+        for (std::size_t count :
+             {std::size_t{0}, std::size_t{1}, std::size_t{15}, std::size_t{16}, std::size_t{17},
+              std::size_t{31}, std::size_t{32}, std::size_t{33}, std::size_t{67}}) {
+            std::vector<std::uint8_t> unpacked(count * m);
+            for (auto& c : unpacked)
+                c = static_cast<std::uint8_t>(code_dist(rng));
+            std::vector<std::uint8_t> packed(count * (m / 2u));
+            assert(simeon::pack_pq_codes_4bit(unpacked.data(), packed.data(), m, count));
+
+            std::vector<float> ref_unpacked(count + 1, -99.0f);
+            std::vector<float> ref_packed(count + 1, -99.0f);
+            std::vector<float> got(count + 1, -99.0f);
+            simeon::simd::pq_fastscan_lut16_scalar(lut.data(), unpacked.data(), m, count, scale,
+                                                   offset, ref_unpacked.data());
+            simeon::simd::pq_fastscan_lut16_packed4_scalar(lut.data(), packed.data(), m, count,
+                                                           scale, offset, ref_packed.data());
+            simeon::simd::pq_fastscan_lut16_packed4(lut.data(), packed.data(), m, count, scale,
+                                                    offset, got.data());
+            for (std::size_t i = 0; i < count; ++i) {
+                assert(ref_packed[i] == ref_unpacked[i]);
+                assert(got[i] == ref_unpacked[i]);
+            }
+            assert(ref_packed[count] == -99.0f);
+            assert(got[count] == -99.0f);
+#if defined(SIMEON_HAS_NEON)
+            std::vector<float> neon(count + 1, -99.0f);
+            simeon::simd::pq_fastscan_lut16_packed4_neon(lut.data(), packed.data(), m, count, scale,
+                                                         offset, neon.data());
+            for (std::size_t i = 0; i < count; ++i)
+                assert(neon[i] == ref_unpacked[i]);
+            assert(neon[count] == -99.0f);
+#endif
+#if defined(SIMEON_HAS_AVX2)
+            std::vector<float> avx2(count + 1, -99.0f);
+            simeon::simd::pq_fastscan_lut16_packed4_avx2(lut.data(), packed.data(), m, count, scale,
+                                                         offset, avx2.data());
+            for (std::size_t i = 0; i < count; ++i)
+                assert(avx2[i] == ref_unpacked[i]);
+            assert(avx2[count] == -99.0f);
+#endif
+        }
+    }
+}
+
+void test_dot4_f32_i8_parity() {
+    const float fdummy[4] = {1.0f, 2.0f, 3.0f, 4.0f};
+    const std::int8_t idummy[4] = {1, -2, 3, -4};
+    float zout[4] = {9.0f, 9.0f, 9.0f, 9.0f};
+    simeon::simd::dot4_f32_i8(nullptr, idummy, idummy, idummy, idummy, zout, 4);
+    assert(zout[0] == 0.0f && zout[1] == 0.0f && zout[2] == 0.0f && zout[3] == 0.0f);
+    zout[0] = 5.0f;
+    simeon::simd::dot4_f32_i8(fdummy, idummy, idummy, nullptr, idummy, zout, 4);
+    assert(zout[0] == 0.0f && zout[1] == 0.0f && zout[2] == 0.0f && zout[3] == 0.0f);
+    zout[1] = 5.0f;
+    simeon::simd::dot4_f32_i8(fdummy, idummy, idummy, idummy, idummy, zout, 0);
+    assert(zout[0] == 0.0f && zout[1] == 0.0f && zout[2] == 0.0f && zout[3] == 0.0f);
+    simeon::simd::dot4_f32_i8(fdummy, idummy, idummy, idummy, idummy, nullptr, 4);
+
+    std::mt19937 rng(0xD07418F3u);
+    std::uniform_real_distribution<float> fdist(-2.0f, 2.0f);
+    std::uniform_int_distribution<int> idist(-128, 127);
+    for (std::size_t n :
+         {std::size_t{0}, std::size_t{1}, std::size_t{3}, std::size_t{4}, std::size_t{7},
+          std::size_t{8}, std::size_t{9}, std::size_t{15}, std::size_t{16}, std::size_t{17},
+          std::size_t{31}, std::size_t{32}, std::size_t{63}, std::size_t{128}, std::size_t{256},
+          std::size_t{384}, std::size_t{513}}) {
+        std::vector<float> q(n);
+        std::vector<std::int8_t> b0(n), b1(n), b2(n), b3(n);
+        for (std::size_t i = 0; i < n; ++i) {
+            q[i] = fdist(rng);
+            b0[i] = static_cast<std::int8_t>(idist(rng));
+            b1[i] = static_cast<std::int8_t>(idist(rng));
+            b2[i] = static_cast<std::int8_t>(idist(rng));
+            b3[i] = static_cast<std::int8_t>(idist(rng));
+        }
+        float ref[4]{};
+        float disp[4]{};
+        float sp[4]{};
+        simeon::simd::dot4_f32_i8_scalar(q.data(), b0.data(), b1.data(), b2.data(), b3.data(), ref,
+                                         n);
+        simeon::simd::dot4_f32_i8(q.data(), b0.data(), b1.data(), b2.data(), b3.data(), disp, n);
+        simeon::simd::dot4_f32_i8(std::span<const float>(q), std::span<const std::int8_t>(b0),
+                                  std::span<const std::int8_t>(b1),
+                                  std::span<const std::int8_t>(b2),
+                                  std::span<const std::int8_t>(b3), std::span<float>(sp));
+        const std::int8_t* bs[4] = {b0.data(), b1.data(), b2.data(), b3.data()};
+        for (int k = 0; k < 4; ++k) {
+            const float single = simeon::simd::dot_f32_i8(q.data(), bs[k], n);
+            const float scale = std::max(1.0f, std::fabs(ref[k]));
+            assert(std::fabs(disp[k] - single) <= 1e-4f * scale);
+            assert(sp[k] == disp[k]);
+            assert(std::fabs(disp[k] - ref[k]) <= 1e-4f * scale);
+        }
+#if defined(SIMEON_HAS_NEON)
+        float nv[4]{};
+        simeon::simd::dot4_f32_i8_neon(q.data(), b0.data(), b1.data(), b2.data(), b3.data(), nv, n);
+        for (int k = 0; k < 4; ++k) {
+            const float scale = std::max(1.0f, std::fabs(ref[k]));
+            assert(std::fabs(nv[k] - ref[k]) <= 1e-4f * scale);
+        }
+#endif
+#if defined(SIMEON_HAS_AVX2)
+        float av[4]{};
+        simeon::simd::dot4_f32_i8_avx2(q.data(), b0.data(), b1.data(), b2.data(), b3.data(), av, n);
+        for (int k = 0; k < 4; ++k)
+            assert(av[k] == simeon::simd::dot_f32_i8_avx2(q.data(), bs[k], n));
+#endif
+    }
+}
+
+void test_dot4_i8_parity() {
+    const std::int8_t idummy[4] = {1, -2, 3, -4};
+    std::int32_t zout[4] = {9, 9, 9, 9};
+    simeon::simd::dot4_i8(nullptr, idummy, idummy, idummy, idummy, zout, 4);
+    assert(zout[0] == 0 && zout[1] == 0 && zout[2] == 0 && zout[3] == 0);
+    zout[0] = 5;
+    simeon::simd::dot4_i8(idummy, nullptr, idummy, idummy, idummy, zout, 4);
+    assert(zout[0] == 0 && zout[1] == 0 && zout[2] == 0 && zout[3] == 0);
+    zout[1] = 5;
+    simeon::simd::dot4_i8(idummy, idummy, idummy, nullptr, idummy, zout, 4);
+    assert(zout[0] == 0 && zout[1] == 0 && zout[2] == 0 && zout[3] == 0);
+    zout[2] = 5;
+    simeon::simd::dot4_i8(idummy, idummy, idummy, idummy, idummy, zout, 0);
+    assert(zout[0] == 0 && zout[1] == 0 && zout[2] == 0 && zout[3] == 0);
+    simeon::simd::dot4_i8(idummy, idummy, idummy, idummy, idummy, nullptr, 4);
+    simeon::simd::dot4_i8_scalar(nullptr, idummy, idummy, idummy, idummy, zout, 4);
+    simeon::simd::dot4_i8_scalar(idummy, idummy, idummy, idummy, idummy, nullptr, 4);
+#if defined(SIMEON_HAS_NEON)
+    zout[3] = 5;
+    simeon::simd::dot4_i8_neon(idummy, idummy, idummy, idummy, nullptr, zout, 4);
+    assert(zout[0] == 0 && zout[1] == 0 && zout[2] == 0 && zout[3] == 0);
+    simeon::simd::dot4_i8_neon(idummy, idummy, idummy, idummy, idummy, nullptr, 4);
+#endif
+#if defined(SIMEON_HAS_AVX2)
+    zout[3] = 5;
+    simeon::simd::dot4_i8_avx2(idummy, idummy, idummy, idummy, nullptr, zout, 4);
+    assert(zout[0] == 0 && zout[1] == 0 && zout[2] == 0 && zout[3] == 0);
+    simeon::simd::dot4_i8_avx2(idummy, idummy, idummy, idummy, idummy, nullptr, 4);
+#endif
+
+    std::mt19937 rng(0xD0741818u);
+    std::uniform_int_distribution<int> idist(-128, 127);
+    for (std::size_t n : {std::size_t{0}, std::size_t{1}, std::size_t{7}, std::size_t{15},
+                          std::size_t{16}, std::size_t{17}, std::size_t{31}, std::size_t{32},
+                          std::size_t{33}, std::size_t{128}, std::size_t{256}, std::size_t{384}}) {
+        std::vector<std::int8_t> a(n), b0(n), b1(n), b2(n), b3(n);
+        for (std::size_t i = 0; i < n; ++i) {
+            a[i] = static_cast<std::int8_t>(idist(rng));
+            b0[i] = static_cast<std::int8_t>(idist(rng));
+            b1[i] = static_cast<std::int8_t>(idist(rng));
+            b2[i] = static_cast<std::int8_t>(idist(rng));
+            b3[i] = static_cast<std::int8_t>(idist(rng));
+        }
+        std::int32_t ref[4]{};
+        std::int32_t disp[4]{};
+        std::int32_t sp[4]{};
+        simeon::simd::dot4_i8_scalar(a.data(), b0.data(), b1.data(), b2.data(), b3.data(), ref, n);
+        simeon::simd::dot4_i8(a.data(), b0.data(), b1.data(), b2.data(), b3.data(), disp, n);
+        simeon::simd::dot4_i8(std::span<const std::int8_t>(a), std::span<const std::int8_t>(b0),
+                              std::span<const std::int8_t>(b1), std::span<const std::int8_t>(b2),
+                              std::span<const std::int8_t>(b3), std::span<std::int32_t>(sp));
+        const std::int8_t* bs[4] = {b0.data(), b1.data(), b2.data(), b3.data()};
+        for (int k = 0; k < 4; ++k) {
+            const std::int32_t single = simeon::simd::dot_i8(a.data(), bs[k], n);
+            assert(ref[k] == single);
+            assert(disp[k] == ref[k]);
+            assert(sp[k] == ref[k]);
+        }
+#if defined(SIMEON_HAS_NEON)
+        std::int32_t nv[4]{};
+        simeon::simd::dot4_i8_neon(a.data(), b0.data(), b1.data(), b2.data(), b3.data(), nv, n);
+        for (int k = 0; k < 4; ++k)
+            assert(nv[k] == ref[k]);
+#endif
+#if defined(SIMEON_HAS_AVX2)
+        std::int32_t av[4]{};
+        simeon::simd::dot4_i8_avx2(a.data(), b0.data(), b1.data(), b2.data(), b3.data(), av, n);
+        for (int k = 0; k < 4; ++k)
+            assert(av[k] == ref[k]);
+#endif
+    }
+
+    // Immunity to -128 * -128 saturation across all SIMD widths.
+    for (std::size_t n : {std::size_t{1}, std::size_t{8}, std::size_t{16}, std::size_t{32},
+                          std::size_t{64}, std::size_t{129}}) {
+        std::vector<std::int8_t> a(n, static_cast<std::int8_t>(-128));
+        std::vector<std::int8_t> b0(n, static_cast<std::int8_t>(-128));
+        std::vector<std::int8_t> b1(n, static_cast<std::int8_t>(127));
+        std::vector<std::int8_t> b2(n, static_cast<std::int8_t>(-128));
+        std::vector<std::int8_t> b3(n, static_cast<std::int8_t>(-127));
+        const std::int32_t exp0 = static_cast<std::int32_t>(n * 16384u);
+        const std::int32_t exp1 =
+            static_cast<std::int32_t>(-128 * 127 * static_cast<std::int64_t>(n));
+        const std::int32_t exp3 = static_cast<std::int32_t>(n * 16256u);
+        std::int32_t sc[4]{}, disp[4]{};
+        simeon::simd::dot4_i8_scalar(a.data(), b0.data(), b1.data(), b2.data(), b3.data(), sc, n);
+        simeon::simd::dot4_i8(a.data(), b0.data(), b1.data(), b2.data(), b3.data(), disp, n);
+        assert(sc[0] == exp0 && sc[1] == exp1 && sc[2] == exp0 && sc[3] == exp3);
+        for (int k = 0; k < 4; ++k)
+            assert(disp[k] == sc[k]);
+#if defined(SIMEON_HAS_NEON)
+        std::int32_t nv[4]{};
+        simeon::simd::dot4_i8_neon(a.data(), b0.data(), b1.data(), b2.data(), b3.data(), nv, n);
+        for (int k = 0; k < 4; ++k)
+            assert(nv[k] == sc[k]);
+#endif
+#if defined(SIMEON_HAS_AVX2)
+        std::int32_t av[4]{};
+        simeon::simd::dot4_i8_avx2(a.data(), b0.data(), b1.data(), b2.data(), b3.data(), av, n);
+        for (int k = 0; k < 4; ++k)
+            assert(av[k] == sc[k]);
+#endif
+    }
+}
+
+void test_fwht_inplace_parity() {
+    for (std::uint32_t n : {1u, 2u, 4u, 8u, 16u, 32u, 64u, 128u, 256u, 512u}) {
+        auto src = make_random(n, 0xF00DF00Du ^ n);
+        auto ref = src;
+        auto disp = src;
+        simeon::simd::fwht_inplace_scalar(ref.data(), n);
+        simeon::simd::fwht_inplace(disp.data(), n);
+        check_close(ref, disp, 1e-4f);
+#if defined(SIMEON_HAS_NEON)
+        auto nv = src;
+        simeon::simd::fwht_inplace_neon(nv.data(), n);
+        check_close(ref, nv, 1e-4f);
+#endif
+#if defined(SIMEON_HAS_AVX2)
+        auto av = src;
+        simeon::simd::fwht_inplace_avx2(av.data(), n);
+        check_close(ref, av, 1e-4f);
+#endif
+    }
+}
+
 } // namespace
 
 int main() {
@@ -636,5 +1008,11 @@ int main() {
     test_bf16_dimensions();
     test_affine_norm_dimensions();
     test_pq_fastscan_lut16_parity();
+    test_pq_fastscan_lut16_packed4_parity();
+    test_dot_i8_parity();
+    test_dot4_i8_parity();
+    test_dot_f32_i8_parity();
+    test_dot4_f32_i8_parity();
+    test_fwht_inplace_parity();
     return 0;
 }

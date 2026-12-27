@@ -53,6 +53,7 @@ simeon_tests = {
   'test_persistent_homology': 'test_persistent_homology.cpp',
   'test_fragment_geometry': 'test_fragment_geometry.cpp',
   'test_case_folding': 'test_case_folding.cpp',
+  'test_geom_and_embed': 'test_geom_and_embed.cpp',
 }
 
 foreach name, src : simeon_tests
