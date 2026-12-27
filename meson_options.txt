@@ -10,3 +10,7 @@ option('enable_fuzz', type: 'boolean', value: false,
   description: 'Build libFuzzer harnesses (clang only). Pair with -Db_sanitize=address.')
 option('enable_coverage', type: 'boolean', value: false,
   description: 'Inject source-based coverage instrumentation (clang) or gcov (gcc).')
+option('enable_hardening', type: 'boolean', value: true,
+  description: 'Enable compiler and linker security hardening flags (stack protector, FORTIFY, RELRO, etc.)')
+option('libcxx_hardening', type: 'combo', choices: ['none', 'fast', 'extensive', 'debug'], value: 'fast',
+  description: 'libc++ hardening mode (_LIBCPP_HARDENING_MODE) on Clang/libc++ toolchains')

@@ -87,6 +87,8 @@ void fwht_inplace(float* data, std::uint32_t n) noexcept {
 std::uint32_t next_pow2(std::uint32_t n) noexcept {
     if (n <= 1)
         return 1;
+    if (n > (1u << 31))
+        return 0; // overflow sentinel
     std::uint32_t p = 1;
     while (p < n)
         p <<= 1;
@@ -219,6 +221,9 @@ Projection::Projection(std::uint32_t sketch_dim, std::uint32_t output_dim, Proje
         // (1/sqrt(pad_n)) and the subsample correction (sqrt(pad_n/k)) into
         // a single 1/sqrt(output_dim) per output entry.
         pad_n_ = next_pow2(sketch_dim_);
+        if (pad_n_ == 0) {
+            throw std::invalid_argument("simeon::Projection: Fwht sketch_dim exceeds 2^31");
+        }
         fwht_scale_ = 1.0f / std::sqrt(static_cast<float>(output_dim_));
 
         signs_.resize(pad_n_);
@@ -328,6 +333,8 @@ Projection::~Projection() = default;
 float Projection::entry(std::uint32_t row, std::uint32_t col) const {
     if (mode_ == ProjectionMode::None)
         return (row == col) ? 1.0f : 0.0f;
+    if (row >= output_dim_ || col >= sketch_dim_)
+        return 0.0f;
     if (mode_ == ProjectionMode::DenseGaussian) {
         return dense_[static_cast<std::size_t>(row) * sketch_dim_ + col];
     }
@@ -338,8 +345,6 @@ float Projection::entry(std::uint32_t row, std::uint32_t col) const {
         return very_sparse_entry(row, col, seed_, sketch_dim_);
     }
     if (mode_ == ProjectionMode::Fwht) {
-        if (row >= output_dim_ || col >= sketch_dim_)
-            return 0.0f;
         return signs_[col] * static_cast<float>(hadamard_sign(sample_[row], col)) * fwht_scale_;
     }
     if (mode_ == ProjectionMode::SparseJL) {

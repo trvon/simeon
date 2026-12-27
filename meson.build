@@ -7,6 +7,7 @@ project('simeon', 'cpp',
     'werror=false',
     'buildtype=debugoptimized',
     'b_ndebug=if-release',
+    'b_pie=true',
   ],
   meson_version: '>=0.63.0',
 )
@@ -17,13 +18,95 @@ host_cpu = host_machine.cpu_family()
 extra_cpp_args = []
 extra_link_args = []
 
+# --- Hardening flags (adapted from yams root meson.build) ---
+if get_option('enable_hardening')
+  if cpp.get_id() == 'msvc' or cpp.get_id() == 'clang-cl'
+    extra_cpp_args += ['/GS', '/sdl']
+    if cpp.has_argument('/guard:cf')
+      extra_cpp_args += '/guard:cf'
+      extra_link_args += '/guard:cf'
+    endif
+  else
+    extra_cpp_args += '-D_GLIBCXX_ASSERTIONS'
+    _libcxx_mode = get_option('libcxx_hardening')
+    if _libcxx_mode != 'none' and cpp.get_id() == 'clang'
+      extra_cpp_args += '-D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_' + _libcxx_mode.to_upper()
+    endif
+    extra_cpp_args += cpp.get_supported_arguments(
+      '-fstack-protector-strong',
+      '-fstack-clash-protection',
+    )
+    if host_machine.system() == 'linux'
+      if host_cpu == 'x86_64'
+        extra_cpp_args += cpp.get_supported_arguments('-fcf-protection=full')
+      elif host_cpu == 'aarch64'
+        extra_cpp_args += cpp.get_supported_arguments('-mbranch-protection=standard')
+      endif
+      foreach _lf : ['-Wl,-z,relro', '-Wl,-z,now', '-Wl,-z,noexecstack']
+        if cpp.has_link_argument(_lf)
+          extra_link_args += _lf
+        endif
+      endforeach
+    endif
+    if get_option('optimization') not in ['0', 'g']
+      extra_cpp_args += ['-U_FORTIFY_SOURCE', '-D_FORTIFY_SOURCE=3']
+      extra_cpp_args += cpp.get_supported_arguments('-ftrivial-auto-var-init=zero')
+    endif
+  endif
+endif
+
+# --- Compile-time safety checks (Clang) ---
+if cpp.get_id() == 'clang'
+  extra_cpp_args += cpp.get_supported_arguments(
+    '-Werror=dangling',
+    '-Werror=return-stack-address',
+    '-Wthread-safety',
+    '-Werror=thread-safety',
+  )
+  extra_cpp_args += '-D_LIBCPP_ENABLE_THREAD_SAFETY_ANNOTATIONS'
+endif
+
+# --- Sanitizer ergonomics ---
+_san = '@0@'.format(get_option('b_sanitize'))
+if _san not in ['none', '[]', '']
+  extra_cpp_args += cpp.get_supported_arguments('-fno-omit-frame-pointer')
+  if _san.contains('undefined')
+    extra_cpp_args += cpp.get_supported_arguments('-fno-sanitize-recover=undefined')
+  endif
+endif
+
+# --- libFuzzer coverage instrumentation for libsimeon ---
+has_libfuzzer = false
+if get_option('enable_fuzz')
+  if cpp.get_id() != 'clang'
+    warning('simeon: enable_fuzz=true ignored; libFuzzer requires clang')
+  else
+    _libfuzzer_probe = '''
+    #include <cstddef>
+    #include <cstdint>
+    extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t*, std::size_t) { return 0; }
+    '''
+    if cpp.has_argument('-fsanitize=fuzzer-no-link') and cpp.links(_libfuzzer_probe, args: ['-fsanitize=fuzzer'], name: 'libFuzzer runtime')
+      has_libfuzzer = true
+      extra_cpp_args += ['-fsanitize=fuzzer-no-link', '-fno-omit-frame-pointer']
+      if _san in ['none', '[]', '']
+        extra_cpp_args += ['-fsanitize=address,undefined', '-fno-sanitize-recover=undefined']
+        extra_link_args += ['-fsanitize=address,undefined']
+      endif
+      message('simeon: libFuzzer coverage instrumentation enabled project-wide')
+    else
+      warning('simeon: enable_fuzz=true ignored; libFuzzer runtime unavailable for this clang')
+    endif
+  endif
+endif
+
 if get_option('enable_coverage')
   if cpp.get_id() == 'clang'
     extra_cpp_args += ['-fprofile-instr-generate', '-fcoverage-mapping']
     extra_link_args += ['-fprofile-instr-generate', '-fcoverage-mapping']
     message('simeon: clang source-based coverage enabled')
   elif cpp.get_id() == 'gcc'
-    extra_cpp_args += ['--coverage']
+    extra_cpp_args += ['--coverage'] + cpp.get_supported_arguments('-fprofile-update=atomic')
     extra_link_args += ['--coverage']
     message('simeon: gcov coverage enabled')
   else
@@ -162,6 +245,8 @@ install_headers(
     'include/simeon/pq.hpp',
     'include/simeon/simd.hpp',
     'include/simeon/bm25.hpp',
+    'include/simeon/flat_hash_map_u64.hpp',
+    'include/simeon/retrieval.hpp',
     'include/simeon/fusion.hpp',
     'include/simeon/minhash.hpp',
     'include/simeon/tokenizer_bpe.hpp',
@@ -182,6 +267,13 @@ install_headers(
     'include/simeon/static_embedding.hpp',
   ],
   subdir: 'simeon',
+)
+
+install_headers(
+  [
+    'include/simeon/detail/ascii.hpp',
+  ],
+  subdir: 'simeon/detail',
 )
 
 if get_option('enable_tests')

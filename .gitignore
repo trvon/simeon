@@ -1,9 +1,13 @@
 build/
 build-*/
+.room/
+tests/fuzz/work/
 benchmarks/results/
 experiments/results/
 fixtures/
 .claude/
+.pi/
+__pycache__/
 *.jsonl
 *.profraw
 *.profdata

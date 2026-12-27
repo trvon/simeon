@@ -54,7 +54,9 @@ std::vector<float> make_tri(std::uint32_t n, const std::vector<float>& sims) {
 //                 component {0,1} born at 0.9, dies at 0.5 (merges with 2).
 // Deaths sorted: 0.5, 0.9
 // LargestGap = 0.9 - 0.5 = 0.4, scale = (0.5 + 0.9) / 2 = 0.7
-// MaxPersistence = death of most persistent pair = 0.9
+// MaxPersistence = death of most persistent pair:
+//   component dying at 0.9 has persistence 1.0 - 0.9 = 0.1
+//   component dying at 0.5 has persistence 1.0 - 0.5 = 0.5 -> death = 0.5
 // Elbow on [0.5, 0.9] -> single gap, curvature picks the middle -> 0.9
 void test_three_point_line() {
     constexpr std::uint32_t n = 3;
@@ -79,8 +81,8 @@ void test_three_point_line() {
     cfg.criterion = PhssConfig::Criterion::MaxPersistence;
     r = phss_select_scale(tri, n, cfg);
     assert(r.selected_scale > 0.0f);
-    // Most persistent pair death is 0.9
-    assert(std::fabs(r.selected_scale - 0.9f) < 1e-4f);
+    // Most persistent finite pair dies at 0.5 (persistence 1.0 - 0.5 = 0.5 > 1.0 - 0.9 = 0.1)
+    assert(std::fabs(r.selected_scale - 0.5f) < 1e-4f);
 
     cfg.criterion = PhssConfig::Criterion::Elbow;
     r = phss_select_scale(tri, n, cfg);

@@ -1,4 +1,24 @@
-simeon_test_args = ['-DSIMEON_TESTING=1']
+# Keep assert() active in release test builds so tests always enforce checks
+# and avoid -Wunused-variable noise from stripped assert-only variables.
+simeon_test_args = ['-DSIMEON_TESTING=1', '-UNDEBUG']
+
+_san_tests = '@0@'.format(get_option('b_sanitize'))
+if _san_tests.contains('address')
+  add_test_setup('asan',
+    env: {
+      'ASAN_OPTIONS': 'detect_stack_use_after_return=1:abort_on_error=1:halt_on_error=1:print_stacktrace=1',
+      'UBSAN_OPTIONS': 'print_stacktrace=1:halt_on_error=1',
+    },
+    is_default: true,
+  )
+elif _san_tests.contains('thread')
+  add_test_setup('tsan',
+    env: {
+      'TSAN_OPTIONS': 'halt_on_error=1:second_deadlock_stack=1:history_size=4',
+    },
+    is_default: true,
+  )
+endif
 
 simeon_tests = {
   'test_tokenizer': 'test_tokenizer.cpp',

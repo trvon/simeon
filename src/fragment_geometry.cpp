@@ -748,8 +748,8 @@ build_doc_semantic_fragments_rich_mmr_from_prep(const Encoder& enc, std::string_
         out.push_back(std::move(candidates[best_idx].frag));
         candidates.erase(candidates.begin() + static_cast<std::ptrdiff_t>(best_idx));
     }
-    if (out.empty() && !rich.empty())
-        out.push_back(std::move(rich[0]));
+    if (out.empty() && !candidates.empty())
+        out.push_back(std::move(candidates[0].frag));
     return out;
 }
 
@@ -880,8 +880,12 @@ std::vector<SemanticFragment> build_doc_semantic_fragments_rich_budgeted_from_pr
     for (std::size_t i = 0; i < anchors.size() && i < max_anchor_keep; ++i)
         out.push_back(std::move(anchors[i].frag));
 
-    if (out.empty() && !rich.empty())
-        out.push_back(std::move(rich[0]));
+    if (out.empty()) {
+        if (!anchors.empty())
+            out.push_back(std::move(anchors[0].frag));
+        else if (!rich.empty())
+            out.push_back(std::move(rich[0]));
+    }
     return out;
 }
 

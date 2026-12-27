@@ -27,10 +27,10 @@ inline std::uint64_t splitmix64(std::uint64_t& state) noexcept {
 
 // Box-Muller standard normal. Consumes two PRNG draws per sample.
 inline float gauss(std::uint64_t& state) noexcept {
-    std::uint64_t a = splitmix64(state) | 1ULL;
-    std::uint64_t b = splitmix64(state) | 1ULL;
-    const float u0 = static_cast<float>(a >> 11) / static_cast<float>(1ULL << 53);
-    const float u1 = static_cast<float>(b >> 11) / static_cast<float>(1ULL << 53);
+    const std::uint64_t a = (splitmix64(state) >> 11) | 1ULL;
+    const std::uint64_t b = splitmix64(state) >> 11;
+    const float u0 = static_cast<float>(a) / static_cast<float>(1ULL << 53);
+    const float u1 = static_cast<float>(b) / static_cast<float>(1ULL << 53);
     const float r = std::sqrt(-2.0f * std::log(u0));
     const float theta = 6.2831853071795864769f * u1;
     return r * std::cos(theta);
@@ -537,17 +537,23 @@ PmiEmbeddings PmiEmbeddings::from_bytes(std::string_view bytes) {
     const std::uint32_t dim = read_u32(bytes.data() + 8);
     const std::uint32_t vn = read_u32(bytes.data() + 12);
     std::size_t cur = 16;
+    const std::size_t rem = bytes.size() - cur;
+    // Each vocab entry requires at least a 4-byte length prefix plus `dim * 4` row bytes.
+    const std::size_t per_entry_min = 4u + static_cast<std::size_t>(dim) * 4u;
+    if (vn > 0 && static_cast<std::size_t>(vn) > rem / per_entry_min) {
+        throw std::invalid_argument("PmiEmbeddings::from_bytes: implausible vocab/dim for payload");
+    }
     PmiEmbeddings out;
     out.dim_ = dim;
     out.vocab_.reserve(vn);
-    out.index_.reserve(vn * 2);
+    out.index_.reserve(static_cast<std::size_t>(vn) * 2u);
     for (std::uint32_t i = 0; i < vn; ++i) {
-        if (cur + 4 > bytes.size()) {
+        if (bytes.size() - cur < 4u) {
             throw std::invalid_argument("PmiEmbeddings::from_bytes: truncated vocab");
         }
         const std::uint32_t len = read_u32(bytes.data() + cur);
         cur += 4;
-        if (cur + len > bytes.size()) {
+        if (bytes.size() - cur < len) {
             throw std::invalid_argument("PmiEmbeddings::from_bytes: truncated token");
         }
         std::string tok(bytes.data() + cur, len);
@@ -555,13 +561,18 @@ PmiEmbeddings PmiEmbeddings::from_bytes(std::string_view bytes) {
         out.index_.emplace(tok, i);
         out.vocab_.push_back(std::move(tok));
     }
-    const std::size_t need = static_cast<std::size_t>(vn) * dim * 4;
-    if (cur + need != bytes.size()) {
+    const std::size_t row_elems = static_cast<std::size_t>(vn) * static_cast<std::size_t>(dim);
+    const std::size_t need = row_elems * 4u;
+    if (bytes.size() - cur != need) {
         throw std::invalid_argument("PmiEmbeddings::from_bytes: row payload size mismatch");
     }
-    out.rows_.resize(static_cast<std::size_t>(vn) * dim);
+    out.rows_.resize(row_elems);
     for (std::size_t i = 0; i < out.rows_.size(); ++i) {
-        out.rows_[i] = read_f32(bytes.data() + cur);
+        const float v = read_f32(bytes.data() + cur);
+        if (!std::isfinite(v)) {
+            throw std::invalid_argument("PmiEmbeddings::from_bytes: non-finite row value");
+        }
+        out.rows_[i] = v;
         cur += 4;
     }
     return out;
