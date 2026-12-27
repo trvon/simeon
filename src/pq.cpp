@@ -114,11 +114,23 @@ inline void prefetch_read(const void* ptr) noexcept {
 #endif
 }
 
+inline std::uint32_t safe_code_idx(std::uint8_t c, std::uint32_t k) noexcept {
+    return static_cast<std::uint32_t>(c) < k ? static_cast<std::uint32_t>(c) : 0u;
+}
+
 float inner_product_from_lut(std::span<const float> lut, std::uint32_t m, std::uint32_t k,
                              const std::uint8_t* code) noexcept {
+    if (code == nullptr || k == 0)
+        return 0.0f;
     float acc = 0.0f;
-    for (std::uint32_t mi = 0; mi < m; ++mi) {
-        acc += lut[static_cast<std::size_t>(mi) * k + code[mi]];
+    if (k == 256u) {
+        for (std::uint32_t mi = 0; mi < m; ++mi) {
+            acc += lut[static_cast<std::size_t>(mi) * 256u + code[mi]];
+        }
+    } else {
+        for (std::uint32_t mi = 0; mi < m; ++mi) {
+            acc += lut[static_cast<std::size_t>(mi) * k + safe_code_idx(code[mi], k)];
+        }
     }
     return acc;
 }
@@ -149,14 +161,25 @@ void inner_product_from_lut_many(std::span<const float> lut, std::uint32_t m, st
         float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
         for (std::uint32_t mi = 0; mi < m; ++mi) {
             const float* row = table + static_cast<std::size_t>(mi) * k;
-            a0 += row[c0[mi]];
-            a1 += row[c1[mi]];
-            a2 += row[c2[mi]];
-            a3 += row[c3[mi]];
-            a4 += row[c4[mi]];
-            a5 += row[c5[mi]];
-            a6 += row[c6[mi]];
-            a7 += row[c7[mi]];
+            if (k == 256u) {
+                a0 += row[c0[mi]];
+                a1 += row[c1[mi]];
+                a2 += row[c2[mi]];
+                a3 += row[c3[mi]];
+                a4 += row[c4[mi]];
+                a5 += row[c5[mi]];
+                a6 += row[c6[mi]];
+                a7 += row[c7[mi]];
+            } else {
+                a0 += row[safe_code_idx(c0[mi], k)];
+                a1 += row[safe_code_idx(c1[mi], k)];
+                a2 += row[safe_code_idx(c2[mi], k)];
+                a3 += row[safe_code_idx(c3[mi], k)];
+                a4 += row[safe_code_idx(c4[mi], k)];
+                a5 += row[safe_code_idx(c5[mi], k)];
+                a6 += row[safe_code_idx(c6[mi], k)];
+                a7 += row[safe_code_idx(c7[mi], k)];
+            }
         }
         out[i] = a0;
         out[i + 1] = a1;
@@ -178,10 +201,17 @@ void inner_product_from_lut_many(std::span<const float> lut, std::uint32_t m, st
         float a3 = 0.0f;
         for (std::uint32_t mi = 0; mi < m; ++mi) {
             const float* row = table + static_cast<std::size_t>(mi) * k;
-            a0 += row[c0[mi]];
-            a1 += row[c1[mi]];
-            a2 += row[c2[mi]];
-            a3 += row[c3[mi]];
+            if (k == 256u) {
+                a0 += row[c0[mi]];
+                a1 += row[c1[mi]];
+                a2 += row[c2[mi]];
+                a3 += row[c3[mi]];
+            } else {
+                a0 += row[safe_code_idx(c0[mi], k)];
+                a1 += row[safe_code_idx(c1[mi], k)];
+                a2 += row[safe_code_idx(c2[mi], k)];
+                a3 += row[safe_code_idx(c3[mi], k)];
+            }
         }
         out[i] = a0;
         out[i + 1] = a1;
@@ -197,7 +227,10 @@ void inner_product_from_lut_many(std::span<const float> lut, std::uint32_t m, st
 
 class ProductQuantizer::Impl {
 public:
-    explicit Impl(PQConfig cfg) : cfg_(cfg) { validate(); }
+    explicit Impl(PQConfig cfg) : cfg_(cfg) {
+        validate();
+        codebooks_.assign(static_cast<std::size_t>(cfg_.m) * cfg_.k * dsub(), 0.0f);
+    }
 
     const PQConfig& config() const noexcept { return cfg_; }
     std::uint32_t dim() const noexcept { return cfg_.dim; }
@@ -230,6 +263,9 @@ public:
     }
 
     void train(const float* training, std::uint32_t n_train, std::uint32_t n_iters) {
+        if (training == nullptr) {
+            throw std::invalid_argument("simeon::ProductQuantizer: training must not be null");
+        }
         if (n_train < cfg_.k) {
             throw std::invalid_argument(
                 "simeon::ProductQuantizer: n_train must be >= k centroids per subspace");
@@ -402,6 +438,8 @@ public:
     }
 
     void encode(const float* vec, std::uint8_t* code) const noexcept {
+        if (vec == nullptr || code == nullptr)
+            return;
         const std::uint32_t dsub_ = dsub();
         for (std::uint32_t mi = 0; mi < cfg_.m; ++mi) {
             const float* x = vec + mi * dsub_;
@@ -411,16 +449,20 @@ public:
     }
 
     void decode(const std::uint8_t* code, float* vec) const noexcept {
+        if (code == nullptr || vec == nullptr)
+            return;
         const std::uint32_t dsub_ = dsub();
         for (std::uint32_t mi = 0; mi < cfg_.m; ++mi) {
-            const float* c = centroid(mi, code[mi]);
+            const float* c = centroid(mi, safe_code_idx(code[mi], cfg_.k));
             std::memcpy(vec + mi * dsub_, c, dsub_ * sizeof(float));
         }
     }
 
     const float* centroid(std::uint32_t mi, std::uint32_t ki) const noexcept {
-        return codebooks_.data() + static_cast<std::size_t>(mi) * cfg_.k * dsub() +
-               static_cast<std::size_t>(ki) * dsub();
+        const std::uint32_t safe_mi = mi < cfg_.m ? mi : 0u;
+        const std::uint32_t safe_ki = ki < cfg_.k ? ki : 0u;
+        return codebooks_.data() + static_cast<std::size_t>(safe_mi) * cfg_.k * dsub() +
+               static_cast<std::size_t>(safe_ki) * dsub();
     }
 
 private:
@@ -521,9 +563,17 @@ public:
     }
 
     float distance_l2_sq(const std::uint8_t* code) const noexcept {
+        if (code == nullptr || k_ == 0)
+            return 0.0f;
         float acc = 0.0f;
-        for (std::uint32_t mi = 0; mi < m_; ++mi) {
-            acc += lut_l2_[static_cast<std::size_t>(mi) * k_ + code[mi]];
+        if (k_ == 256u) {
+            for (std::uint32_t mi = 0; mi < m_; ++mi) {
+                acc += lut_l2_[static_cast<std::size_t>(mi) * 256u + code[mi]];
+            }
+        } else {
+            for (std::uint32_t mi = 0; mi < m_; ++mi) {
+                acc += lut_l2_[static_cast<std::size_t>(mi) * k_ + safe_code_idx(code[mi], k_)];
+            }
         }
         return acc;
     }
@@ -604,6 +654,14 @@ public:
         inner_product_batch(codes, count, out);
     }
 
+    void inner_product_batch_fastscan_packed4(const std::uint8_t* packed_codes, std::size_t count,
+                                              float* out) const noexcept {
+        if (k_ <= 16 && (m_ & 1u) == 0u) {
+            simd::pq_fastscan_lut16_packed4(lut_u8_.data(), packed_codes, m_, count,
+                                            fastscan_scale_, fastscan_offset_, out);
+        }
+    }
+
     void inner_product_gather(const std::uint8_t* codes, const std::size_t* indices,
                               std::size_t count, float* out) const noexcept {
         const std::size_t stride = m_;
@@ -634,18 +692,25 @@ private:
             max_span = std::max(max_span, mx - mn);
         }
         fastscan_offset_ = static_cast<float>(offset_sum);
-        if (max_span <= 0.0f) {
+        if (!std::isfinite(max_span) || !std::isfinite(fastscan_offset_) || max_span <= 1e-30f) {
             fastscan_scale_ = 0.0f;
+            if (!std::isfinite(fastscan_offset_))
+                fastscan_offset_ = 0.0f;
             return;
         }
         fastscan_scale_ = max_span / 255.0f;
         const float inv_scale = 255.0f / max_span;
+        if (!std::isfinite(inv_scale)) {
+            fastscan_scale_ = 0.0f;
+            return;
+        }
         for (std::uint32_t mi = 0; mi < m_; ++mi) {
             const float* row = lut_ip_.data() + static_cast<std::size_t>(mi) * k_;
             std::uint8_t* dst = lut_u8_.data() + static_cast<std::size_t>(mi) * 16u;
             const float mn = mins[mi];
             for (std::uint32_t ki = 0; ki < k_; ++ki) {
-                const float q = std::clamp((row[ki] - mn) * inv_scale, 0.0f, 255.0f);
+                const float raw = (row[ki] - mn) * inv_scale;
+                const float q = std::isfinite(raw) ? std::clamp(raw, 0.0f, 255.0f) : 0.0f;
                 dst[ki] = static_cast<std::uint8_t>(std::lround(q));
             }
         }
@@ -679,6 +744,11 @@ void PQInnerProductQuery::inner_product_batch(const std::uint8_t* codes, std::si
 void PQInnerProductQuery::inner_product_batch_fastscan(const std::uint8_t* codes, std::size_t count,
                                                        float* out) const noexcept {
     impl_->inner_product_batch_fastscan(codes, count, out);
+}
+void PQInnerProductQuery::inner_product_batch_fastscan_packed4(const std::uint8_t* packed_codes,
+                                                               std::size_t count,
+                                                               float* out) const noexcept {
+    impl_->inner_product_batch_fastscan_packed4(packed_codes, count, out);
 }
 void PQInnerProductQuery::inner_product_gather(const std::uint8_t* codes,
                                                const std::size_t* indices, std::size_t count,

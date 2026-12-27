@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cassert>
 #include <cstdint>
 #include <limits>
 #include <span>
@@ -185,6 +186,33 @@ void affine_norm_avx2(const float* src, const float* mean, const float* std_dev,
 // and the exact inverse widening. Pure bit moves — every tier is bit-identical.
 void bf16_pack_scalar(const float* src, std::uint16_t* dst, std::uint32_t n) noexcept;
 void bf16_unpack_scalar(const std::uint16_t* src, float* dst, std::uint32_t n) noexcept;
+// Unnormalized in-place Fast Walsh-Hadamard Transform.
+// Precondition: n == 0 or (n is a power of 2 and n <= (1u << 30)), and data != nullptr when n > 0.
+void fwht_inplace_scalar(float* data, std::uint32_t n) noexcept;
+
+// Exact signed int8 x int8 -> int32 inner product (immune to -128 * -128 saturation).
+// Accumulates modulo 2^32 (no signed UB); exact without wraparound for n <= 131071 on [-128, 127]
+// and n <= 133144 on [-127, 127]. Returns 0 if a == nullptr || b == nullptr || n == 0.
+std::int32_t dot_i8_scalar(const std::int8_t* a, const std::int8_t* b, std::size_t n) noexcept;
+
+// 1x4 blocked exact signed int8 x int8 -> int32 inner product (immune to -128 * -128 saturation).
+// Loads `a` once per vector chunk and accumulates 4 int8 vectors modulo 2^32 (bit-identical across
+// all tiers). Writes 0 to out[0..3] if any input pointer is null or n == 0 (no-op if out ==
+// nullptr).
+void dot4_i8_scalar(const std::int8_t* a, const std::int8_t* b0, const std::int8_t* b1,
+                    const std::int8_t* b2, const std::int8_t* b3, std::int32_t* out,
+                    std::size_t n) noexcept;
+
+// Asymmetric float32 x int8 -> float inner product.
+// Returns 0.0f if a == nullptr || b == nullptr || n == 0.
+float dot_f32_i8_scalar(const float* a, const std::int8_t* b, std::size_t n) noexcept;
+
+// 1x4 blocked asymmetric float32 x int8 -> float inner product: loads query `q`
+// once per 16 elements and accumulates 4 int8 document vectors simultaneously.
+// Writes 0.0f to out[0..3] if any input pointer is null or n == 0 (no-op if out == nullptr).
+void dot4_f32_i8_scalar(const float* q, const std::int8_t* b0, const std::int8_t* b1,
+                        const std::int8_t* b2, const std::int8_t* b3, float* out,
+                        std::size_t n) noexcept;
 
 // 4-bit SIMD FastScan PQ LUT inner product (André et al. 2021 TPAMI).
 // `lut_u8` has `m * 16` quantized uint8 entries (16 per subspace); `codes` has
@@ -194,19 +222,50 @@ void pq_fastscan_lut16_scalar(const std::uint8_t* lut_u8, const std::uint8_t* co
                               std::uint32_t m, std::size_t count, float scale, float offset,
                               float* out) noexcept;
 
+// True 4-bit nibble-packed SIMD FastScan PQ LUT inner product.
+// Requires `m` even (`m % 2 == 0`); each vector occupies `m / 2` bytes where the low nibble
+// (`byte & 0x0F`) encodes subspace `2*j` and the high nibble (`byte >> 4`) encodes subspace
+// `2*j + 1`. Cuts PQ code RAM and memory bandwidth in half relative to unpacked 1B/code storage.
+void pq_fastscan_lut16_packed4_scalar(const std::uint8_t* lut_u8, const std::uint8_t* packed_codes,
+                                      std::uint32_t m, std::size_t count, float scale, float offset,
+                                      float* out) noexcept;
+
 #if defined(SIMEON_HAS_NEON)
 void bf16_pack_neon(const float* src, std::uint16_t* dst, std::uint32_t n) noexcept;
 void bf16_unpack_neon(const std::uint16_t* src, float* dst, std::uint32_t n) noexcept;
+void fwht_inplace_neon(float* data, std::uint32_t n) noexcept;
+std::int32_t dot_i8_neon(const std::int8_t* a, const std::int8_t* b, std::size_t n) noexcept;
+void dot4_i8_neon(const std::int8_t* a, const std::int8_t* b0, const std::int8_t* b1,
+                  const std::int8_t* b2, const std::int8_t* b3, std::int32_t* out,
+                  std::size_t n) noexcept;
+float dot_f32_i8_neon(const float* a, const std::int8_t* b, std::size_t n) noexcept;
+void dot4_f32_i8_neon(const float* q, const std::int8_t* b0, const std::int8_t* b1,
+                      const std::int8_t* b2, const std::int8_t* b3, float* out,
+                      std::size_t n) noexcept;
 void pq_fastscan_lut16_neon(const std::uint8_t* lut_u8, const std::uint8_t* codes, std::uint32_t m,
                             std::size_t count, float scale, float offset, float* out) noexcept;
+void pq_fastscan_lut16_packed4_neon(const std::uint8_t* lut_u8, const std::uint8_t* packed_codes,
+                                    std::uint32_t m, std::size_t count, float scale, float offset,
+                                    float* out) noexcept;
 #endif
 
 #if defined(SIMEON_HAS_AVX2)
 void bf16_pack_avx2(const float* src, std::uint16_t* dst, std::uint32_t n) noexcept;
 void bf16_unpack_avx2(const std::uint16_t* src, float* dst, std::uint32_t n) noexcept;
 void fwht_inplace_avx2(float* data, std::uint32_t n) noexcept;
+std::int32_t dot_i8_avx2(const std::int8_t* a, const std::int8_t* b, std::size_t n) noexcept;
+void dot4_i8_avx2(const std::int8_t* a, const std::int8_t* b0, const std::int8_t* b1,
+                  const std::int8_t* b2, const std::int8_t* b3, std::int32_t* out,
+                  std::size_t n) noexcept;
+float dot_f32_i8_avx2(const float* a, const std::int8_t* b, std::size_t n) noexcept;
+void dot4_f32_i8_avx2(const float* q, const std::int8_t* b0, const std::int8_t* b1,
+                      const std::int8_t* b2, const std::int8_t* b3, float* out,
+                      std::size_t n) noexcept;
 void pq_fastscan_lut16_avx2(const std::uint8_t* lut_u8, const std::uint8_t* codes, std::uint32_t m,
                             std::size_t count, float scale, float offset, float* out) noexcept;
+void pq_fastscan_lut16_packed4_avx2(const std::uint8_t* lut_u8, const std::uint8_t* packed_codes,
+                                    std::uint32_t m, std::size_t count, float scale, float offset,
+                                    float* out) noexcept;
 #endif
 
 // Runtime-selected dispatcher.
@@ -497,6 +556,148 @@ inline void pq_fastscan_lut16(const std::uint8_t* lut_u8, const std::uint8_t* co
     }
 }
 
+inline void pq_fastscan_lut16_packed4(const std::uint8_t* lut_u8, const std::uint8_t* packed_codes,
+                                      std::uint32_t m, std::size_t count, float scale, float offset,
+                                      float* out) noexcept {
+    SimdTier tier = active_simd_tier();
+    switch (tier) {
+#if defined(SIMEON_HAS_NEON)
+        case SimdTier::Neon:
+            pq_fastscan_lut16_packed4_neon(lut_u8, packed_codes, m, count, scale, offset, out);
+            return;
+#endif
+#if defined(SIMEON_HAS_AVX2)
+        case SimdTier::Avx2:
+            pq_fastscan_lut16_packed4_avx2(lut_u8, packed_codes, m, count, scale, offset, out);
+            return;
+#endif
+        default:
+            pq_fastscan_lut16_packed4_scalar(lut_u8, packed_codes, m, count, scale, offset, out);
+            return;
+    }
+}
+
+inline void fwht_inplace(float* data, std::uint32_t n) noexcept {
+    assert((n == 0u || ((n & (n - 1u)) == 0u && n <= (1u << 30))) &&
+           "simeon::simd::fwht_inplace requires n == 0 or power-of-two n <= 2^30");
+    if (n > 0u)
+        assert(data != nullptr && "simeon::simd::fwht_inplace requires non-null data");
+    SimdTier tier = active_simd_tier();
+    switch (tier) {
+#if defined(SIMEON_HAS_NEON)
+        case SimdTier::Neon:
+            fwht_inplace_neon(data, n);
+            return;
+#endif
+#if defined(SIMEON_HAS_AVX2)
+        case SimdTier::Avx2:
+            fwht_inplace_avx2(data, n);
+            return;
+#endif
+        default:
+            fwht_inplace_scalar(data, n);
+            return;
+    }
+}
+
+inline std::int32_t dot_i8(const std::int8_t* a, const std::int8_t* b, std::size_t n) noexcept {
+    if (a == nullptr || b == nullptr || n == 0)
+        return 0;
+    SimdTier tier = active_simd_tier();
+    switch (tier) {
+#if defined(SIMEON_HAS_NEON)
+        case SimdTier::Neon:
+            return dot_i8_neon(a, b, n);
+#endif
+#if defined(SIMEON_HAS_AVX2)
+        case SimdTier::Avx2:
+            return dot_i8_avx2(a, b, n);
+#endif
+        default:
+            return dot_i8_scalar(a, b, n);
+    }
+}
+
+inline void dot4_i8(const std::int8_t* a, const std::int8_t* b0, const std::int8_t* b1,
+                    const std::int8_t* b2, const std::int8_t* b3, std::int32_t* out,
+                    std::size_t n) noexcept {
+    if (out == nullptr)
+        return;
+    if (a == nullptr || b0 == nullptr || b1 == nullptr || b2 == nullptr || b3 == nullptr ||
+        n == 0) {
+        out[0] = 0;
+        out[1] = 0;
+        out[2] = 0;
+        out[3] = 0;
+        return;
+    }
+    SimdTier tier = active_simd_tier();
+    switch (tier) {
+#if defined(SIMEON_HAS_NEON)
+        case SimdTier::Neon:
+            dot4_i8_neon(a, b0, b1, b2, b3, out, n);
+            return;
+#endif
+#if defined(SIMEON_HAS_AVX2)
+        case SimdTier::Avx2:
+            dot4_i8_avx2(a, b0, b1, b2, b3, out, n);
+            return;
+#endif
+        default:
+            dot4_i8_scalar(a, b0, b1, b2, b3, out, n);
+            return;
+    }
+}
+
+inline float dot_f32_i8(const float* a, const std::int8_t* b, std::size_t n) noexcept {
+    if (a == nullptr || b == nullptr || n == 0)
+        return 0.0f;
+    SimdTier tier = active_simd_tier();
+    switch (tier) {
+#if defined(SIMEON_HAS_NEON)
+        case SimdTier::Neon:
+            return dot_f32_i8_neon(a, b, n);
+#endif
+#if defined(SIMEON_HAS_AVX2)
+        case SimdTier::Avx2:
+            return dot_f32_i8_avx2(a, b, n);
+#endif
+        default:
+            return dot_f32_i8_scalar(a, b, n);
+    }
+}
+
+inline void dot4_f32_i8(const float* q, const std::int8_t* b0, const std::int8_t* b1,
+                        const std::int8_t* b2, const std::int8_t* b3, float* out,
+                        std::size_t n) noexcept {
+    if (out == nullptr)
+        return;
+    if (q == nullptr || b0 == nullptr || b1 == nullptr || b2 == nullptr || b3 == nullptr ||
+        n == 0) {
+        out[0] = 0.0f;
+        out[1] = 0.0f;
+        out[2] = 0.0f;
+        out[3] = 0.0f;
+        return;
+    }
+    SimdTier tier = active_simd_tier();
+    switch (tier) {
+#if defined(SIMEON_HAS_NEON)
+        case SimdTier::Neon:
+            dot4_f32_i8_neon(q, b0, b1, b2, b3, out, n);
+            return;
+#endif
+#if defined(SIMEON_HAS_AVX2)
+        case SimdTier::Avx2:
+            dot4_f32_i8_avx2(q, b0, b1, b2, b3, out, n);
+            return;
+#endif
+        default:
+            dot4_f32_i8_scalar(q, b0, b1, b2, b3, out, n);
+            return;
+    }
+}
+
 namespace detail {
 
 inline std::uint32_t checked_count(std::size_t size) {
@@ -513,6 +714,11 @@ inline void require_size(std::size_t actual, std::size_t expected) {
 inline void require_output4(std::span<float> output) {
     if (output.size() != 4)
         throw std::invalid_argument("SIMD blocked-dot output span must contain four floats");
+}
+
+inline void require_output4(std::span<std::int32_t> output) {
+    if (output.size() != 4)
+        throw std::invalid_argument("SIMD blocked-dot output span must contain four int32 values");
 }
 
 } // namespace detail
@@ -611,6 +817,38 @@ inline void bf16_pack(std::span<const float> source, std::span<std::uint16_t> de
 inline void bf16_unpack(std::span<const std::uint16_t> source, std::span<float> destination) {
     detail::require_size(destination.size(), source.size());
     bf16_unpack(source.data(), destination.data(), detail::checked_count(source.size()));
+}
+
+inline std::int32_t dot_i8(std::span<const std::int8_t> a, std::span<const std::int8_t> b) {
+    detail::require_size(b.size(), a.size());
+    return dot_i8(a.data(), b.data(), a.size());
+}
+
+inline void dot4_i8(std::span<const std::int8_t> a, std::span<const std::int8_t> b0,
+                    std::span<const std::int8_t> b1, std::span<const std::int8_t> b2,
+                    std::span<const std::int8_t> b3, std::span<std::int32_t> output) {
+    detail::require_size(b0.size(), a.size());
+    detail::require_size(b1.size(), a.size());
+    detail::require_size(b2.size(), a.size());
+    detail::require_size(b3.size(), a.size());
+    detail::require_output4(output);
+    dot4_i8(a.data(), b0.data(), b1.data(), b2.data(), b3.data(), output.data(), a.size());
+}
+
+inline float dot_f32_i8(std::span<const float> a, std::span<const std::int8_t> b) {
+    detail::require_size(b.size(), a.size());
+    return dot_f32_i8(a.data(), b.data(), a.size());
+}
+
+inline void dot4_f32_i8(std::span<const float> q, std::span<const std::int8_t> b0,
+                        std::span<const std::int8_t> b1, std::span<const std::int8_t> b2,
+                        std::span<const std::int8_t> b3, std::span<float> output) {
+    detail::require_size(b0.size(), q.size());
+    detail::require_size(b1.size(), q.size());
+    detail::require_size(b2.size(), q.size());
+    detail::require_size(b3.size(), q.size());
+    detail::require_output4(output);
+    dot4_f32_i8(q.data(), b0.data(), b1.data(), b2.data(), b3.data(), output.data(), q.size());
 }
 
 } // namespace simeon::simd

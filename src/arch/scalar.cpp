@@ -192,7 +192,7 @@ void pq_fastscan_lut16_scalar(const std::uint8_t* lut_u8, const std::uint8_t* co
     if (count == 0)
         return;
     detail::debug_assert_buffer(lut_u8, m * 16u);
-    detail::debug_assert_required(codes);
+    detail::debug_assert_buffer(codes, count * m);
     detail::debug_assert_required(out);
     for (std::size_t v = 0; v < count; ++v) {
         const std::uint8_t* c = codes + v * m;
@@ -202,6 +202,126 @@ void pq_fastscan_lut16_scalar(const std::uint8_t* lut_u8, const std::uint8_t* co
         }
         out[v] = std::fma(static_cast<float>(sum), scale, offset);
     }
+}
+
+void pq_fastscan_lut16_packed4_scalar(const std::uint8_t* lut_u8, const std::uint8_t* packed_codes,
+                                      std::uint32_t m, std::size_t count, float scale, float offset,
+                                      float* out) noexcept {
+    if (count == 0 || out == nullptr)
+        return;
+    if ((m & 1u) != 0u) {
+        assert(false && "pq_fastscan_lut16_packed4 requires even m");
+        return;
+    }
+    if (m == 0u) {
+        const float val = std::fma(0.0f, scale, offset);
+        for (std::size_t v = 0; v < count; ++v)
+            out[v] = val;
+        return;
+    }
+    detail::debug_assert_buffer(lut_u8, m * 16u);
+    detail::debug_assert_required(packed_codes);
+    const std::size_t packed_stride = static_cast<std::size_t>(m) / 2u;
+    for (std::size_t v = 0; v < count; ++v) {
+        const std::uint8_t* c = packed_codes + v * packed_stride;
+        std::uint32_t sum = 0;
+        for (std::size_t j = 0; j < packed_stride; ++j) {
+            const std::uint8_t byte = c[j];
+            const std::size_t base = j * 32u;
+            sum += lut_u8[base + (byte & 0x0Fu)];
+            sum += lut_u8[base + 16u + (byte >> 4u)];
+        }
+        out[v] = std::fma(static_cast<float>(sum), scale, offset);
+    }
+}
+
+void fwht_inplace_scalar(float* data, std::uint32_t n) noexcept {
+    detail::debug_assert_buffer(data, n);
+    for (std::uint32_t h = 1; h < n; h <<= 1) {
+        for (std::uint32_t i = 0; i < n; i += h << 1) {
+            for (std::uint32_t j = i; j < i + h; ++j) {
+                const float x = data[j];
+                const float y = data[j + h];
+                data[j] = x + y;
+                data[j + h] = x - y;
+            }
+        }
+    }
+}
+
+std::int32_t dot_i8_scalar(const std::int8_t* a, const std::int8_t* b, std::size_t n) noexcept {
+    if (a == nullptr || b == nullptr || n == 0)
+        return 0;
+    std::uint32_t acc = 0;
+    for (std::size_t i = 0; i < n; ++i) {
+        const std::int32_t prod = static_cast<std::int32_t>(a[i]) * static_cast<std::int32_t>(b[i]);
+        acc += static_cast<std::uint32_t>(prod);
+    }
+    return static_cast<std::int32_t>(acc);
+}
+
+void dot4_i8_scalar(const std::int8_t* a, const std::int8_t* b0, const std::int8_t* b1,
+                    const std::int8_t* b2, const std::int8_t* b3, std::int32_t* out,
+                    std::size_t n) noexcept {
+    if (out == nullptr)
+        return;
+    if (a == nullptr || b0 == nullptr || b1 == nullptr || b2 == nullptr || b3 == nullptr ||
+        n == 0) {
+        out[0] = 0;
+        out[1] = 0;
+        out[2] = 0;
+        out[3] = 0;
+        return;
+    }
+    std::uint32_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+    for (std::size_t i = 0; i < n; ++i) {
+        const std::int32_t ai = static_cast<std::int32_t>(a[i]);
+        s0 += static_cast<std::uint32_t>(ai * static_cast<std::int32_t>(b0[i]));
+        s1 += static_cast<std::uint32_t>(ai * static_cast<std::int32_t>(b1[i]));
+        s2 += static_cast<std::uint32_t>(ai * static_cast<std::int32_t>(b2[i]));
+        s3 += static_cast<std::uint32_t>(ai * static_cast<std::int32_t>(b3[i]));
+    }
+    out[0] = static_cast<std::int32_t>(s0);
+    out[1] = static_cast<std::int32_t>(s1);
+    out[2] = static_cast<std::int32_t>(s2);
+    out[3] = static_cast<std::int32_t>(s3);
+}
+
+float dot_f32_i8_scalar(const float* a, const std::int8_t* b, std::size_t n) noexcept {
+    if (a == nullptr || b == nullptr || n == 0)
+        return 0.0f;
+    float acc = 0.0f;
+    for (std::size_t i = 0; i < n; ++i) {
+        acc += a[i] * static_cast<float>(b[i]);
+    }
+    return acc;
+}
+
+void dot4_f32_i8_scalar(const float* q, const std::int8_t* b0, const std::int8_t* b1,
+                        const std::int8_t* b2, const std::int8_t* b3, float* out,
+                        std::size_t n) noexcept {
+    if (out == nullptr)
+        return;
+    if (q == nullptr || b0 == nullptr || b1 == nullptr || b2 == nullptr || b3 == nullptr ||
+        n == 0) {
+        out[0] = 0.0f;
+        out[1] = 0.0f;
+        out[2] = 0.0f;
+        out[3] = 0.0f;
+        return;
+    }
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    for (std::size_t i = 0; i < n; ++i) {
+        const float qi = q[i];
+        s0 += qi * static_cast<float>(b0[i]);
+        s1 += qi * static_cast<float>(b1[i]);
+        s2 += qi * static_cast<float>(b2[i]);
+        s3 += qi * static_cast<float>(b3[i]);
+    }
+    out[0] = s0;
+    out[1] = s1;
+    out[2] = s2;
+    out[3] = s3;
 }
 
 } // namespace simeon::simd
